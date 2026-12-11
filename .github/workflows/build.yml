@@ -1,0 +1,249 @@
+# Cross-builds the custom Wine explorer.exe (PE-only, via mingw-w64, 32 + 64 bit)
+# from the files in overlay/programs/explorer/.
+#
+# Save this file as  .github/workflows/build.yml
+#
+# It is the same pipeline that already built your previous explorer.exe, with
+# these additions:
+#   1. A pre-flight check that every file listed in Makefile.in exists in the
+#      overlay (a forgotten new .c file would otherwise fail much later).
+#   2. The build runs in parallel (make -j) and, if it fails, is re-run
+#      serially so build.log ends with a readable first error.
+#   3. A non-fatal check that the produced files carry the Wine builtin marker.
+#   4. Older runs of the same branch are cancelled when you push again.
+#   5. After explorer.exe is built, setup_explorer.exe (setup/ folder in your repo) is
+#      compiled with mingw and embeds everything, so one file installs it all.
+#   6. Files (WinShellFM, folder winshellfm/ in your repo) is the file manager window
+#      used by explorer.exe. It is built here with plain mingw-w64, with the same flags
+#      and fallbacks as its own workflow, and embedded into setup_explorer.exe. If it
+#      fails to build, explorer.exe and the setup still build (explorer then keeps its
+#      built-in file manager window).
+#
+# If it fails: open the run, download the "build-logs" artifact and paste the
+# error text back to Claude. build.log is the file that matters.
+
+name: Build custom explorer.exe
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'overlay/**'
+      - 'setup/**'
+      - 'winshellfm/**'
+      - '.github/workflows/build.yml'
+
+concurrency:
+  group: build-explorer-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Same source as the build that already worked for you.
+  # To build against the Winlator tree instead, use:
+  #   WINE_REPO: https://github.com/brunodev85/wine-10.10-custom.git
+  #   WINE_REF:  main
+  WINE_REPO: https://gitlab.winehq.org/wine/wine.git
+  WINE_REF: wine-10.10
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout this repo (your overlay files)
+        uses: actions/checkout@v4
+        with:
+          path: overlay-repo
+
+      - name: Pre-flight - overlay matches Makefile.in
+        run: |
+          set -e
+          cd overlay-repo/overlay/programs/explorer
+          echo "Overlay files:"; ls -la
+          missing=0
+          for f in $(sed -n '/^SOURCES/,$p' Makefile.in | tr -d '\\' | grep -oE '[A-Za-z0-9_]+\.(c|rc)'); do
+            if [ ! -f "$f" ]; then
+              echo "::error::Makefile.in lists $f but it is not in overlay/programs/explorer"
+              missing=1
+            fi
+          done
+          for f in *.c; do
+            grep -q "$f" Makefile.in || echo "::warning::$f is in the overlay but not listed in Makefile.in, so it will NOT be built"
+          done
+          [ -f ../../../setup/setup_explorer.c ] || echo "::warning::setup/setup_explorer.c not found - setup_explorer.exe will not be built"
+          [ -f ../../../winshellfm/winshell_fm.c ] || echo "::warning::winshellfm/winshell_fm.c not found - explorer will keep its built-in file manager window"
+          exit $missing
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential flex bison gettext perl \
+            gcc-mingw-w64 g++-mingw-w64 mingw-w64-tools \
+            git
+
+      # Files (WinShellFM): same compiler flags and fallbacks as its own workflow.
+      # continue-on-error: a problem here must never stop explorer.exe from being built.
+      - name: Build Files (WinShellFM), the file manager used by explorer.exe
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -u -o pipefail
+          SRC="$PWD/overlay-repo/winshellfm"
+          if [ ! -f "$SRC/winshell_fm.c" ]; then
+            echo "::warning::winshellfm/winshell_fm.c not found - skipping the file manager"
+            exit 1
+          fi
+          mkdir -p fm-out
+          OUT="$PWD/fm-out"
+          cd "$SRC"
+          [ -f app.ico ] || echo "::warning::winshellfm/app.ico not found - the file manager is built without its icon"
+          FLAGS="-std=gnu11 -w -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration -municode -mwindows"
+          LIBS="-lgdi32 -luser32 -lshell32 -lcomdlg32 -lcomctl32 -lole32 -luuid -lshlwapi -ladvapi32 -lmsimg32 -lwinmm"
+
+          build() {  # $1 = compiler prefix, $2 = x86|x64
+            P="$1"; A="$2"; LOG="$OUT/build_fm_$A.log"; EXE="$OUT/winshellfm_$A.exe"
+            : > "$LOG"
+            RES=""
+            if [ -f app.rc ] && [ -f app.ico ]; then
+              if "$P-windres" app.rc -O coff -o "app_$A.o" 2>&1 | tee -a "$LOG" && [ -s "app_$A.o" ]; then
+                RES="app_$A.o"
+              else
+                echo "::warning::$A: icon resource failed to compile, building without icon" | tee -a "$LOG"
+              fi
+            fi
+            for TRY in "-O2 -static" "-O1 -static" "-O0 -static" "-O1"; do
+              echo "=== $A: $P-gcc $TRY ===" | tee -a "$LOG"
+              rm -f "$EXE"
+              if "$P-gcc" $TRY -s $FLAGS winshell_fm.c $RES -o "$EXE" $LIBS 2>&1 | tee -a "$LOG" && [ -s "$EXE" ]; then
+                echo "$A: built with '$TRY'" | tee -a "$LOG"
+                return 0
+              fi
+            done
+            echo "::error::Files $A build failed - see build_fm_$A.log in the build-logs artifact"
+            return 1
+          }
+
+          RC=0
+          build i686-w64-mingw32 x86 || RC=1
+          build x86_64-w64-mingw32 x64 || RC=1
+
+          # a correct static build only needs Windows' own DLLs (Winlator has no libgcc / winpthread DLLs)
+          for A in x86 x64; do
+            [ -f "$OUT/winshellfm_$A.exe" ] || continue
+            P=i686-w64-mingw32; [ "$A" = x64 ] && P=x86_64-w64-mingw32
+            BAD=$("$P-objdump" -p "$OUT/winshellfm_$A.exe" | sed -n 's/.*DLL Name: //p' | grep -viE '^(kernel32|user32|gdi32|shell32|comdlg32|comctl32|ole32|shlwapi|advapi32|msimg32|winmm|msvcrt|api-ms-win-.*|ucrtbase)\.dll$' || true)
+            [ -z "$BAD" ] || echo "::warning::winshellfm_$A.exe imports extra DLLs: $BAD"
+          done
+          ls -l "$OUT"
+          exit $RC
+
+      - name: Clone Wine source
+        run: |
+          git clone --depth 1 --branch "$WINE_REF" "$WINE_REPO" wine-src
+
+      - name: Apply your overlay onto programs/explorer
+        run: |
+          set -e
+          SRC=overlay-repo/overlay/programs/explorer
+          DST=wine-src/programs/explorer
+          cp -v "$SRC"/* "$DST"/
+
+      - name: Configure (PE-only, 32+64-bit, via mingw-w64)
+        working-directory: wine-src
+        run: |
+          set -o pipefail
+          mkdir build-pe
+          cd build-pe
+          # --without-x / --without-wayland / --without-freetype: only the
+          # cross-compiled Windows PE explorer.exe (--with-mingw) is wanted,
+          # not Wine's Linux host side, so none of those dev packages are needed.
+          ../configure \
+            --enable-archs=i386,x86_64 \
+            --with-mingw \
+            --disable-tests \
+            --without-x \
+            --without-wayland \
+            --without-freetype \
+            2>&1 | tee ../../configure.log
+
+      - name: Build
+        working-directory: wine-src/build-pe
+        run: |
+          set -o pipefail
+          # parallel first (fast); if anything fails, redo serially so the
+          # first real compiler error is the last thing in build.log
+          if ! make -j"$(nproc)" 2>&1 | tee ../../build.log; then
+            echo "::warning::parallel build failed, re-running serially to get a clean error"
+            make 2>&1 | tee -a ../../build.log
+          fi
+
+      # Runs whether the steps above succeeded or failed.
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            configure.log
+            build.log
+            fm-out/build_fm_x86.log
+            fm-out/build_fm_x64.log
+          if-no-files-found: warn
+
+      - name: Collect the built explorer.exe files
+        if: success()
+        run: |
+          set -e
+          mkdir -p dist
+          cp -v wine-src/build-pe/programs/explorer/i386-windows/explorer.exe   dist/explorer_i386.exe
+          cp -v wine-src/build-pe/programs/explorer/x86_64-windows/explorer.exe dist/explorer_x86_64.exe
+          for a in x86 x64; do
+            if [ -s "fm-out/winshellfm_$a.exe" ]; then cp -v "fm-out/winshellfm_$a.exe" "dist/winshellfm_$a.exe"; fi
+          done
+          cp -v overlay-repo/install_custom_explorer.bat dist/ 2>/dev/null || true
+          ls -la dist
+
+      # Standalone mingw program (not part of the Wine tree). If it fails, the
+      # explorer.exe artifact is still uploaded.
+      - name: Build setup_explorer.exe (embeds both explorer builds)
+        if: success()
+        continue-on-error: true
+        run: |
+          set -e
+          mkdir -p setup-build
+          cp overlay-repo/setup/setup_explorer.c overlay-repo/setup/setup_explorer.rc setup-build/
+          cp dist/explorer_i386.exe dist/explorer_x86_64.exe setup-build/
+          # the file manager is optional: a tiny placeholder tells setup to skip it
+          for a in x86 x64; do
+            if [ -s "fm-out/winshellfm_$a.exe" ]; then cp "fm-out/winshellfm_$a.exe" "setup-build/winshellfm_$a.exe"
+            else printf 'placeholder: file manager not built' > "setup-build/winshellfm_$a.exe"; echo "::warning::winshellfm_$a.exe was not built - setup will not install it"; fi
+          done
+          cd setup-build
+          for arch in x86_64 i686; do
+            tool="$arch-w64-mingw32"
+            "$tool-windres" -O coff -i setup_explorer.rc -o "res_$arch.o"
+            "$tool-gcc" -O2 -Wall -municode -mwindows -o "setup_$arch.exe" setup_explorer.c "res_$arch.o" \
+              -luser32 -ladvapi32 -lkernel32
+          done
+          cp setup_x86_64.exe ../dist/setup_explorer.exe
+          cp setup_i686.exe   ../dist/setup_explorer_x86.exe
+          ls -la ../dist
+
+      - name: Check the Wine builtin marker (informational)
+        if: success()
+        run: |
+          for f in dist/explorer_i386.exe dist/explorer_x86_64.exe; do
+            if grep -aq "Wine builtin DLL" "$f"; then
+              echo "OK: $f carries the Wine builtin marker"
+            else
+              echo "::warning::$f has no 'Wine builtin DLL' marker - Wine may treat it as a native exe"
+            fi
+          done
+
+      - name: Upload explorer.exe
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: explorer-exe
+          path: dist/*
+          if-no-files-found: error
