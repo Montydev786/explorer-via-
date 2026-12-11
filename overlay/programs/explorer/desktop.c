@@ -40,6 +40,9 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(explorer);
 
+#define BORDER_SIZE  4
+#define PADDING_SIZE 4
+#define TITLE_CHARS  14
 #define DESKTOP_CLASS_ATOM ((LPCWSTR)MAKEINTATOM(32769))
 #define DESKTOP_ALL_ACCESS 0x01ff
 
@@ -735,9 +738,6 @@ static void add_folder( const WCHAR *folder )
     free( glob );
 }
 
-#define BORDER_SIZE  4
-#define PADDING_SIZE 4
-#define TITLE_CHARS  14
 
 static DWORD read_desktop_dword( const WCHAR *name, DWORD def )
 {
