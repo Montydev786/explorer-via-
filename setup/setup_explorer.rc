@@ -1,0 +1,8 @@
+/* The explorer builds and the Files (WinShellFM) file manager builds are embedded as raw
+ * resources. The GitHub workflow copies them next to this file under these names before
+ * compiling; if the file manager could not be built it supplies tiny placeholders and
+ * setup simply skips installing it. */
+101 RCDATA "explorer_i386.exe"
+102 RCDATA "explorer_x86_64.exe"
+103 RCDATA "winshellfm_x86.exe"
+104 RCDATA "winshellfm_x64.exe"

@@ -1,0 +1,2106 @@
+/*
+ * Windows 10 style Start panel.
+ *
+ * Sections (every one can be moved / collapsed in the settings or with its own button):
+ *   - power strip: menu, user folder, documents, pictures, settings, power. Left, right, top or bottom.
+ *   - user section: picture (circle / rounded / square, any size) and name.
+ *   - app list: search box + the Start Menu programs as a list, two columns, a grid of 4 or 5 icons, or
+ *     tiles of random size and colour.
+ *   - right pane: pinned tiles (square level 1-8, vertical / horizontal rectangle level 1-5, any colour,
+ *     drag to move, right-click for the size menu, shuffle button) and/or quick links, in either order.
+ *   Arrangements: list left | list top | tiles top | list right. The whole panel is mirrored when the
+ *   taskbar is on the right edge.
+ *
+ * If anything goes wrong creating the panel, show_start_panel() returns FALSE and startmenu.c falls back
+ * to the classic popup menu.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#include <windows.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+
+#include <wine/debug.h>
+
+#include "explorer_private.h"
+#include "resource.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(explorer);
+
+#ifndef EM_SETCUEBANNER
+#define EM_SETCUEBANNER 0x1501
+#endif
+#ifndef GET_WHEEL_DELTA_WPARAM
+#define GET_WHEEL_DELTA_WPARAM(w) ((short)HIWORD(w))
+#endif
+#ifndef WHEEL_DELTA
+#define WHEEL_DELTA 120
+#endif
+
+#define ID_SEARCH_EDIT   1
+#define TIMER_WATCH      1
+#define WATCH_MS         100
+#define SHOW_GRACE_MS    800
+#define DRAG_START       5
+
+#define S(x) ui_scale( x )
+
+struct app_entry
+{
+    WCHAR name[96];
+    WCHAR path[MAX_PATH];
+    HICON icon;
+    BOOL  icon_loaded;
+    COLORREF color;            /* tile colour from the icon */
+    BOOL  color_set;
+};
+
+enum { BAR_MENU, BAR_USER, BAR_DOCS, BAR_PICS, BAR_SETTINGS, BAR_POWER, BAR_COUNT };
+enum { CELL_APP, CELL_HEADER };
+enum { HIT_NONE, HIT_BAR, HIT_USER, HIT_LCOLLAPSE, HIT_TCOLLAPSE, HIT_SHUFFLE, HIT_APP, HIT_TILE, HIT_LINK };
+
+struct cell { RECT rc; int kind; int index; WCHAR letter; };
+struct hit  { int kind; int index; };
+
+static HWND panel, edit;
+static WNDPROC edit_orig;
+static HFONT font_ui, font_small, font_head, font_title;
+static HBRUSH box_brush;
+static struct ui_canvas cv;
+
+static struct app_entry *entries;
+static int n_entries, cap_entries;
+static int *vis, n_vis;                 /* entries matching the search text, in order */
+static struct cell *cells;
+static int n_cells, cap_cells;
+static DWORD last_scan, show_tick;
+
+static HICON tile_icons[TB_MAX_TILES];
+static BOOL  tile_loaded[TB_MAX_TILES];
+static COLORREF tile_colors[TB_MAX_TILES];
+static RECT tile_rc[TB_MAX_TILES];
+static RECT link_rc[TB_MAX_LINKS];
+static int app_content_h, tiles_content_h, links_content_h;
+
+static int panel_w, panel_h, ncols;
+static RECT r_bar_base, r_bar, r_user;
+static RECT r_lhdr, r_lcollapse, r_search, r_lbody;
+static RECT r_thdr, r_tcollapse, r_shuffle, r_tbody;
+static RECT r_khdr, r_kbody;
+static BOOL show_search, show_lbody, show_tbody, show_links;
+static int list_scroll, tiles_scroll, links_scroll;
+
+static struct hit hot;
+static int sel_vis = -1;
+static BOOL bar_expanded, menu_open, tracking, sb_dragging;
+static int sb_grab;
+static WCHAR filter[128];
+
+/* tile drag */
+static int drag_tile = -1, drop_tile = -1;
+static BOOL tile_dragging;
+static POINT drag_origin, drag_cursor;
+
+/* user picture cache */
+static DWORD *user_argb;
+static int user_argb_size;
+static WCHAR user_argb_path[MAX_PATH];
+
+/* ------------------------------------------------------------------ */
+/* basics                                                               */
+/* ------------------------------------------------------------------ */
+
+static BOOL mirrored(void)
+{
+    return tb_cfg.edge == TB_EDGE_RIGHT;
+}
+
+static void mirror_rect( RECT *rc )
+{
+    int l = panel_w - rc->right, r = panel_w - rc->left;
+
+    rc->left = l;
+    rc->right = r;
+}
+
+static COLORREF panel_bg(void)
+{
+    COLORREF base = tb_base_color();
+
+    return ui_blend( base, ui_luma( base ) > 150 ? RGB(255,255,255) : RGB(0,0,0), 14 );
+}
+
+static COLORREF box_bg(void)
+{
+    return ui_luma( tb_base_color() ) > 150 ? RGB(255,255,255) : RGB(238,238,238);
+}
+
+/* the taskbar on the left edge may pull the power strip against the screen edge */
+static int power_pos(void)
+{
+    if (tb_cfg.sp_power_attach && tb_cfg.edge == TB_EDGE_LEFT) return SP_POWER_LEFT;
+    return tb_cfg.sp_power_pos;
+}
+
+static BOOL power_vertical(void)
+{
+    return power_pos() == SP_POWER_LEFT || power_pos() == SP_POWER_RIGHT;
+}
+
+static int bar_glyph( int idx )
+{
+    switch (idx)
+    {
+    case BAR_MENU:     return GLYPH_MENU;
+    case BAR_USER:     return GLYPH_USER;
+    case BAR_DOCS:     return GLYPH_DOC;
+    case BAR_PICS:     return GLYPH_PICTURE;
+    case BAR_SETTINGS: return GLYPH_GEAR;
+    default:           return GLYPH_POWER;
+    }
+}
+
+static const WCHAR *bar_label( int idx )
+{
+    switch (idx)
+    {
+    case BAR_MENU:     return L"START";
+    case BAR_USER:     return L"User folder";
+    case BAR_DOCS:     return L"Documents";
+    case BAR_PICS:     return L"Pictures";
+    case BAR_SETTINGS: return L"Settings";
+    default:           return L"Power";
+    }
+}
+
+static void get_bar_item_rect( int idx, RECT *rc )
+{
+    int t = S( 48 );
+
+    if (power_vertical())
+    {
+        int y = idx == BAR_MENU ? r_bar.top + S( 8 ) : r_bar.bottom - (BAR_COUNT - idx) * t;
+
+        SetRect( rc, r_bar.left, y, r_bar.right, y + t );
+    }
+    else
+    {
+        int x = idx == BAR_MENU ? r_bar.left + S( 8 ) : r_bar.right - (BAR_COUNT - idx) * t;
+
+        SetRect( rc, x, r_bar.top, x + t, r_bar.bottom );
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* app list data (scanning code kept from the earlier version)          */
+/* ------------------------------------------------------------------ */
+
+static void free_entries(void)
+{
+    int i;
+
+    for (i = 0; i < n_entries; i++)
+        if (entries[i].icon) DestroyIcon( entries[i].icon );
+    free( entries );
+    entries = NULL;
+    n_entries = cap_entries = 0;
+}
+
+static void add_entry( const WCHAR *name, const WCHAR *path )
+{
+    int i;
+
+    for (i = 0; i < n_entries; i++)
+        if (!lstrcmpiW( entries[i].name, name )) return;      /* user + common duplicates */
+
+    if (n_entries == cap_entries)
+    {
+        int cap = cap_entries ? cap_entries * 2 : 64;
+        struct app_entry *tmp = realloc( entries, cap * sizeof(*tmp) );
+
+        if (!tmp) return;
+        entries = tmp;
+        cap_entries = cap;
+    }
+    memset( &entries[n_entries], 0, sizeof(entries[0]) );
+    lstrcpynW( entries[n_entries].name, name, ARRAY_SIZE(entries[0].name) );
+    lstrcpynW( entries[n_entries].path, path, MAX_PATH );
+    n_entries++;
+}
+
+static void scan_dir( const WCHAR *dir, int depth )
+{
+    WIN32_FIND_DATAW fd;
+    WCHAR pattern[MAX_PATH];
+    HANDLE h;
+
+    if (lstrlenW( dir ) + 3 >= MAX_PATH) return;
+    lstrcpyW( pattern, dir );
+    lstrcatW( pattern, L"\\*" );
+    if ((h = FindFirstFileW( pattern, &fd )) == INVALID_HANDLE_VALUE) return;
+
+    do
+    {
+        WCHAR full[MAX_PATH], name[96];
+        const WCHAR *dot;
+        int len;
+
+        if (fd.cFileName[0] == '.' && (!fd.cFileName[1] || (fd.cFileName[1] == '.' && !fd.cFileName[2])))
+            continue;
+        if (lstrlenW( dir ) + 1 + lstrlenW( fd.cFileName ) >= MAX_PATH) continue;
+        lstrcpyW( full, dir );
+        lstrcatW( full, L"\\" );
+        lstrcatW( full, fd.cFileName );
+
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            if (depth < 4) scan_dir( full, depth + 1 );
+            continue;
+        }
+        dot = wcsrchr( fd.cFileName, '.' );
+        if (!dot || lstrcmpiW( dot, L".lnk" )) continue;
+
+        len = (int)(dot - fd.cFileName);
+        if (len >= (int)ARRAY_SIZE(name)) len = ARRAY_SIZE(name) - 1;
+        memcpy( name, fd.cFileName, len * sizeof(WCHAR) );
+        name[len] = 0;
+        if (StrStrIW( name, L"uninstall" )) continue;
+        add_entry( name, full );
+    }
+    while (FindNextFileW( h, &fd ));
+    FindClose( h );
+}
+
+static void add_builtin( const WCHAR *name, const WCHAR *exe )
+{
+    WCHAR path[MAX_PATH];
+
+    if (!ExpandEnvironmentStringsW( exe, path, ARRAY_SIZE(path) )) return;
+    if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) return;
+    add_entry( name, path );
+}
+
+static int cmp_entries( const void *a, const void *b )
+{
+    return lstrcmpiW( ((const struct app_entry *)a)->name, ((const struct app_entry *)b)->name );
+}
+
+static void scan_start_menu(void)
+{
+    WCHAR path[MAX_PATH], self[MAX_PATH];
+
+    free_entries();
+
+    if (SUCCEEDED( SHGetFolderPathW( NULL, CSIDL_PROGRAMS, NULL, 0, path ))) scan_dir( path, 0 );
+    if (SUCCEEDED( SHGetFolderPathW( NULL, CSIDL_COMMON_PROGRAMS, NULL, 0, path ))) scan_dir( path, 0 );
+
+    if (GetModuleFileNameW( NULL, self, ARRAY_SIZE(self) )) add_entry( L"File Explorer", self );
+    add_builtin( L"Control Panel",      L"%SystemRoot%\\system32\\control.exe" );
+    add_builtin( L"Notepad",            L"%SystemRoot%\\system32\\notepad.exe" );
+    add_builtin( L"WordPad",            L"%SystemRoot%\\system32\\wordpad.exe" );
+    add_builtin( L"Command Prompt",     L"%SystemRoot%\\system32\\cmd.exe" );
+    add_builtin( L"Registry Editor",    L"%SystemRoot%\\regedit.exe" );
+    add_builtin( L"Registry Editor",    L"%SystemRoot%\\system32\\regedit.exe" );
+    add_builtin( L"Task Manager",       L"%SystemRoot%\\system32\\taskmgr.exe" );
+    add_builtin( L"Wine Configuration", L"%SystemRoot%\\system32\\winecfg.exe" );
+    add_builtin( L"Uninstaller",        L"%SystemRoot%\\system32\\uninstaller.exe" );
+
+    if (n_entries > 1) qsort( entries, n_entries, sizeof(entries[0]), cmp_entries );
+    last_scan = GetTickCount();
+}
+
+static HICON entry_icon( int i )
+{
+    if (!entries[i].icon_loaded)
+    {
+        entries[i].icon = ui_file_icon( entries[i].path, TRUE );
+        entries[i].icon_loaded = TRUE;
+    }
+    return entries[i].icon;
+}
+
+static COLORREF entry_color( int i )
+{
+    if (!entries[i].color_set)
+    {
+        entries[i].color = ui_blend( ui_icon_color( entry_icon( i ) ), RGB(0,0,0), 38 );
+        entries[i].color_set = TRUE;
+    }
+    return entries[i].color;
+}
+
+static WCHAR entry_letter( const WCHAR *name )
+{
+    WCHAR c = name[0];
+
+    if (c >= 'a' && c <= 'z') c -= 32;
+    return (c >= 'A' && c <= 'Z') ? c : '#';
+}
+
+static void apply_filter(void)
+{
+    int i;
+
+    free( vis );
+    vis = malloc( (size_t)(n_entries + 1) * sizeof(int) );
+    n_vis = 0;
+    list_scroll = 0;
+    if (!vis) return;
+    for (i = 0; i < n_entries; i++)
+        if (!filter[0] || StrStrIW( entries[i].name, filter )) vis[n_vis++] = i;
+    sel_vis = filter[0] && n_vis ? 0 : -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* tiles                                                                */
+/* ------------------------------------------------------------------ */
+
+static void free_tile_icons(void)
+{
+    int i;
+
+    for (i = 0; i < TB_MAX_TILES; i++)
+    {
+        if (tile_icons[i]) DestroyIcon( tile_icons[i] );
+        tile_icons[i] = NULL;
+        tile_loaded[i] = FALSE;
+    }
+}
+
+static HICON tile_icon( int i )
+{
+    if (!tile_loaded[i])
+    {
+        const struct tb_tile *t = &tb_cfg.tiles[i];
+
+        tile_icons[i] = ui_file_icon( t->path, TRUE );
+        tile_loaded[i] = TRUE;
+        if (t->has_color) tile_colors[i] = t->color;
+        else if (tb_cfg.sp_random_colors) tile_colors[i] = ui_blend( ui_hash_color( ui_hash_name( t->path ) ), RGB(0,0,0), 22 );
+        else tile_colors[i] = ui_blend( ui_icon_color( tile_icons[i] ), RGB(0,0,0), 38 );
+    }
+    return tile_icons[i];
+}
+
+/* size in pixels of a tile: square level 1..8, vertical / horizontal rectangle level 1..5 */
+static void tile_dims( int shape, int level, int max_w, int *w, int *h )
+{
+    int base = S( 40 + 24 * (level - 1) );
+
+    switch (shape)
+    {
+    case TILE_SQUARE: *w = *h = S( 32 + 24 * (level - 1) ); break;
+    case TILE_VRECT:  *w = base; *h = base * 2; break;
+    default:          *w = base * 2; *h = base; break;
+    }
+    if (max_w > 0 && *w > max_w)
+    {
+        *h = *h * max_w / *w;
+        *w = max_w;
+    }
+}
+
+/* shelf packing: left to right, wrap when the next tile does not fit; returns the content height */
+static int flow_layout( RECT *out, const int (*dims)[2], int n, const RECT *body, int scroll )
+{
+    int gap = S( 4 ), bw = body->right - body->left, x = 0, y = 0, row_h = 0, i;
+
+    for (i = 0; i < n; i++)
+    {
+        int w = dims[i][0], h = dims[i][1];
+
+        if (x > 0 && x + w > bw)
+        {
+            x = 0;
+            y += row_h + gap;
+            row_h = 0;
+        }
+        SetRect( &out[i], body->left + x, body->top + y - scroll, body->left + x + w, body->top + y + h - scroll );
+        x += w + gap;
+        if (h > row_h) row_h = h;
+    }
+    return y + row_h;
+}
+
+/* ------------------------------------------------------------------ */
+/* quick links                                                          */
+/* ------------------------------------------------------------------ */
+
+struct link_info { const WCHAR *token; const WCHAR *label; int glyph; };
+
+static const struct link_info link_infos[] =
+{
+    { L"@computer",  L"This PC",       GLYPH_MONITOR },
+    { L"@documents", L"Documents",     GLYPH_DOC },
+    { L"@pictures",  L"Pictures",      GLYPH_PICTURE },
+    { L"@downloads", L"Downloads",     GLYPH_DOWN },
+    { L"@desktop",   L"Desktop",       GLYPH_APPS },
+    { L"@control",   L"Control Panel", GLYPH_GEAR },
+    { L"@settings",  L"Settings",      GLYPH_GEAR },
+};
+
+static void link_label( const WCHAR *entry, WCHAR *out, int len, int *glyph )
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(link_infos); i++)
+        if (!lstrcmpiW( entry, link_infos[i].token ))
+        {
+            lstrcpynW( out, link_infos[i].label, len );
+            *glyph = link_infos[i].glyph;
+            return;
+        }
+    ui_display_name( entry, out, len );
+    *glyph = GetFileAttributesW( entry ) != INVALID_FILE_ATTRIBUTES &&
+             (GetFileAttributesW( entry ) & FILE_ATTRIBUTE_DIRECTORY) ? GLYPH_FOLDER : GLYPH_RUN;
+}
+
+/* ------------------------------------------------------------------ */
+/* user picture                                                         */
+/* ------------------------------------------------------------------ */
+
+static void user_display_name( WCHAR *out, int len )
+{
+    if (tb_cfg.sp_user_name[0]) lstrcpynW( out, tb_cfg.sp_user_name, len );
+    else ui_user_name( out, len );
+}
+
+static const DWORD *user_picture( int size )
+{
+    static WCHAR failed_path[MAX_PATH];
+
+    if (!tb_cfg.sp_user_image[0]) return NULL;
+    if (user_argb && user_argb_size == size && !lstrcmpW( user_argb_path, tb_cfg.sp_user_image )) return user_argb;
+    if (!lstrcmpW( failed_path, tb_cfg.sp_user_image )) return NULL;
+
+    free( user_argb );
+    user_argb = malloc( (size_t)size * size * sizeof(DWORD) );
+    user_argb_size = size;
+    lstrcpynW( user_argb_path, tb_cfg.sp_user_image, MAX_PATH );
+    if (!user_argb || !ui_load_image_argb( tb_cfg.sp_user_image, size, user_argb ))
+    {
+        free( user_argb );
+        user_argb = NULL;
+        lstrcpynW( failed_path, tb_cfg.sp_user_image, MAX_PATH );
+        return NULL;
+    }
+    failed_path[0] = 0;
+    return user_argb;
+}
+
+/* coverage 0..4 of pixel (px,py) by the avatar shape, 2x2 sub-samples (antialiased edge) */
+static int shape_cover( int px, int py, int size, int shape )
+{
+    int sx, sy, count = 0;
+    int rr = shape == SP_SHAPE_CIRCLE ? 2 * size : (shape == SP_SHAPE_ROUNDED ? 4 * size / 6 : 0);
+
+    for (sy = 0; sy < 2; sy++)
+        for (sx = 0; sx < 2; sx++)
+        {
+            int X = 4 * px + 1 + 2 * sx, Y = 4 * py + 1 + 2 * sy, full = 4 * size, in = 1;
+
+            if (shape == SP_SHAPE_CIRCLE)
+                in = (X - 2 * size) * (X - 2 * size) + (Y - 2 * size) * (Y - 2 * size) <= 4 * size * size;
+            else if (shape == SP_SHAPE_ROUNDED)
+            {
+                int cx = X < rr ? rr : (X > full - rr ? full - rr : X);
+                int cy = Y < rr ? rr : (Y > full - rr ? full - rr : Y);
+
+                in = (X - cx) * (X - cx) + (Y - cy) * (Y - cy) <= rr * rr;
+            }
+            count += in;
+        }
+    return count;
+}
+
+/* draws the avatar into the canvas; returns TRUE when it used a picture (else the caller adds a glyph) */
+static BOOL draw_avatar( int x, int y, int size )
+{
+    const DWORD *pic = user_picture( size );
+    int px, py;
+
+    if (!pic)
+    {
+        RECT rc;
+        int radius = tb_cfg.sp_user_shape == SP_SHAPE_CIRCLE ? size / 2 : (tb_cfg.sp_user_shape == SP_SHAPE_ROUNDED ? size / 6 : 0);
+
+        SetRect( &rc, x, y, x + size, y + size );
+        ui_fill_round( &cv, &rc, tb_cfg.accent, 255, radius );
+        return FALSE;
+    }
+    for (py = 0; py < size; py++)
+        for (px = 0; px < size; px++)
+        {
+            DWORD p = pic[py * size + px];
+            int cover = shape_cover( px, py, size, tb_cfg.sp_user_shape ), a = (p >> 24) * cover / 4;
+
+            if (a > 0) ui_blend_argb( &cv, x + px, y + py, &(DWORD){ (p & 0x00ffffff) | ((DWORD)a << 24) }, 1, 1 );
+        }
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ */
+/* layout                                                               */
+/* ------------------------------------------------------------------ */
+
+static void free_cells(void)
+{
+    n_cells = 0;
+}
+
+static void add_cell( int kind, int index, WCHAR letter, int l, int t, int r, int b )
+{
+    if (n_cells == cap_cells)
+    {
+        int cap = cap_cells ? cap_cells * 2 : 128;
+        struct cell *tmp = realloc( cells, cap * sizeof(*tmp) );
+
+        if (!tmp) return;
+        cells = tmp;
+        cap_cells = cap;
+    }
+    cells[n_cells].kind = kind;
+    cells[n_cells].index = index;
+    cells[n_cells].letter = letter;
+    SetRect( &cells[n_cells].rc, l, t, r, b );
+    n_cells++;
+}
+
+static int list_max_scroll(void)
+{
+    return max( 0, app_content_h - (r_lbody.bottom - r_lbody.top) );
+}
+
+static int tiles_max_scroll(void)
+{
+    return max( 0, tiles_content_h - (r_tbody.bottom - r_tbody.top) );
+}
+
+static int links_max_scroll(void)
+{
+    return max( 0, links_content_h - (r_kbody.bottom - r_kbody.top) );
+}
+
+/* positions of every app cell, tile and link inside the current regions and scroll offsets */
+static void layout_cells(void)
+{
+    int mode = tb_cfg.sp_list_mode, i;
+
+    free_cells();
+    app_content_h = tiles_content_h = links_content_h = 0;
+
+    if (show_lbody)
+    {
+        int bw = r_lbody.right - r_lbody.left;
+
+        list_scroll = max( 0, min( list_max_scroll(), list_scroll ));
+        if (mode == SP_VIEW_LIST)
+        {
+            WCHAR last = 0;
+            int y = 0;
+
+            for (i = 0; i < n_vis; i++)
+            {
+                int e = vis[i];
+                WCHAR letter = entry_letter( entries[e].name );
+
+                if (!filter[0] && letter != last)
+                {
+                    add_cell( CELL_HEADER, e, letter, r_lbody.left, r_lbody.top + y - list_scroll,
+                              r_lbody.right, r_lbody.top + y + S( 30 ) - list_scroll );
+                    y += S( 30 );
+                    last = letter;
+                }
+                add_cell( CELL_APP, e, 0, r_lbody.left, r_lbody.top + y - list_scroll, r_lbody.right,
+                          r_lbody.top + y + S( 40 ) - list_scroll );
+                y += S( 40 );
+            }
+            app_content_h = y;
+        }
+        else if (mode == SP_VIEW_2COL || mode == SP_VIEW_GRID4 || mode == SP_VIEW_GRID5)
+        {
+            int cols = mode == SP_VIEW_2COL ? 2 : (mode == SP_VIEW_GRID4 ? 4 : 5);
+            int cw = max( 1, bw / cols), rh = mode == SP_VIEW_2COL ? S( 44 ) : S( 84 );
+
+            for (i = 0; i < n_vis; i++)
+            {
+                int col = i % cols, row = i / cols;
+
+                add_cell( CELL_APP, vis[i], 0, r_lbody.left + col * cw, r_lbody.top + row * rh - list_scroll,
+                          r_lbody.left + (col + 1) * cw, r_lbody.top + (row + 1) * rh - list_scroll );
+            }
+            app_content_h = ((n_vis + cols - 1) / cols) * rh;
+        }
+        else    /* random tiles */
+        {
+            int (*dims)[2] = malloc( (size_t)(n_vis + 1) * sizeof(*dims) );
+            RECT *rcs = malloc( (size_t)(n_vis + 1) * sizeof(RECT) );
+
+            if (dims && rcs)
+            {
+                for (i = 0; i < n_vis; i++)
+                {
+                    UINT h = ui_hash_name( entries[vis[i]].name ) ^ (tb_cfg.sp_seed * 2654435761u);
+                    int shape = h % 6 < 3 ? TILE_SQUARE : (h % 6 == 3 ? TILE_VRECT : TILE_HRECT);
+                    int level = shape == TILE_SQUARE ? 2 + (h >> 8) % 4 : 2 + (h >> 8) % 3;
+
+                    tile_dims( shape, level, bw, &dims[i][0], &dims[i][1] );
+                }
+                app_content_h = flow_layout( rcs, (const int (*)[2])dims, n_vis, &r_lbody, list_scroll );
+                for (i = 0; i < n_vis; i++)
+                    add_cell( CELL_APP, vis[i], 0, rcs[i].left, rcs[i].top, rcs[i].right, rcs[i].bottom );
+            }
+            free( dims );
+            free( rcs );
+        }
+        list_scroll = max( 0, min( list_max_scroll(), list_scroll ));
+    }
+
+    if (show_tbody)
+    {
+        int (*dims)[2] = malloc( (size_t)(tb_cfg.tile_count + 1) * sizeof(*dims) );
+
+        if (dims)
+        {
+            for (i = 0; i < tb_cfg.tile_count; i++)
+                tile_dims( tb_cfg.tiles[i].shape, tb_cfg.tiles[i].level, r_tbody.right - r_tbody.left,
+                           &dims[i][0], &dims[i][1] );
+            tiles_content_h = flow_layout( tile_rc, (const int (*)[2])dims, tb_cfg.tile_count, &r_tbody, tiles_scroll );
+            tiles_scroll = max( 0, min( tiles_max_scroll(), tiles_scroll ));
+            free( dims );
+        }
+    }
+    else for (i = 0; i < tb_cfg.tile_count; i++) SetRectEmpty( &tile_rc[i] );
+
+    if (show_links)
+    {
+        int rh = S( 40 );
+
+        for (i = 0; i < tb_cfg.link_count; i++)
+            SetRect( &link_rc[i], r_kbody.left, r_kbody.top + i * rh - links_scroll, r_kbody.right,
+                     r_kbody.top + (i + 1) * rh - links_scroll );
+        links_content_h = tb_cfg.link_count * rh;
+        links_scroll = max( 0, min( links_max_scroll(), links_scroll ));
+    }
+    else for (i = 0; i < tb_cfg.link_count; i++) SetRectEmpty( &link_rc[i] );
+}
+
+/* which side of the panel a pane sits on: 0 left, 1 right, 2 top, 3 bottom (after mirroring) */
+static int pane_side( BOOL list )
+{
+    int layout = tb_cfg.sp_layout, side;
+
+    switch (layout)
+    {
+    case SP_LIST_LEFT:  side = list ? 0 : 1; break;
+    case SP_LIST_RIGHT: side = list ? 1 : 0; break;
+    case SP_LIST_TOP:   side = list ? 2 : 3; break;
+    default:            side = list ? 3 : 2; break;
+    }
+    if (mirrored() && side < 2) side ^= 1;
+    return side;
+}
+
+static int chevron_for( BOOL list, BOOL collapsed )
+{
+    static const int toward[] = { GLYPH_LEFT, GLYPH_RIGHT, GLYPH_UP, GLYPH_DOWN };
+    static const int away[]   = { GLYPH_RIGHT, GLYPH_LEFT, GLYPH_DOWN, GLYPH_UP };
+    int side = pane_side( list );
+
+    return collapsed ? away[side] : toward[side];
+}
+
+static void layout_panel(void)
+{
+    int sw = GetSystemMetrics( SM_CXSCREEN ), sh = GetSystemMetrics( SM_CYSCREEN );
+    int bar_t = S( 48 ), hdr = S( 36 ), strip = S( 40 ), unit = S( 100 );
+    int layout = tb_cfg.sp_layout, lm = tb_cfg.sp_list_mode, pos = power_pos();
+    BOOL stacked = layout == SP_LIST_TOP || layout == SP_TILES_TOP;
+    BOOL list_col = tb_cfg.sp_list_collapsed;
+    BOOL has_tiles = tb_cfg.sp_pane_mode != SP_PANE_LINKS, has_links = tb_cfg.sp_pane_mode != SP_PANE_TILES;
+    BOOL right_collapsed = tb_cfg.sp_pane_mode == SP_PANE_TILES && tb_cfg.sp_tiles_collapsed;
+    BOOL tiles_col = tb_cfg.sp_tiles_collapsed;
+    int user_h = tb_cfg.sp_show_user ? max( S( 56 ), S( tb_cfg.sp_user_size ) + S( 16 ) ) : 0;
+    int wl, wt, content_w, content_h, avail_h, bar_w;
+    RECT C, A, R;
+
+    switch (lm)
+    {
+    case SP_VIEW_2COL:  wl = S( 380 ); break;
+    case SP_VIEW_GRID4: wl = S( 4 * 84 + 24 ); break;
+    case SP_VIEW_GRID5: wl = S( 5 * 80 + 24 ); break;
+    case SP_VIEW_TILES: wl = S( 360 ); break;
+    default:            wl = S( 296 ); break;
+    }
+    bar_w = S( 48 );
+    avail_h = sh - (tb_is_horizontal() ? tb_cfg.thickness : 0) - S( 8 );
+
+    for (ncols = 3; ncols > 0; ncols--)
+    {
+        wt = ncols * unit + S( 24 );
+        content_w = stacked ? max( wl, wt ) : wl + wt;
+        if (content_w + (power_vertical() ? bar_w : 0) <= sw - S( 4 )) break;
+    }
+    if (!ncols) { wt = S( 124 ); ncols = 1; }
+    wt = ncols * unit + S( 24 );
+    content_w = stacked ? max( wl, wt ) : wl + wt;
+    if (content_w + (power_vertical() ? bar_w : 0) > sw - S( 4 ))      /* very narrow screen */
+    {
+        content_w = sw - S( 4 ) - (power_vertical() ? bar_w : 0);
+        wl = content_w * 55 / 100;
+        wt = content_w - wl;
+    }
+
+    content_h = max( S( 320 ), min( stacked ? S( 720 ) : S( 620 ), avail_h - (power_vertical() ? 0 : bar_t) ));
+    panel_w = content_w + (power_vertical() ? bar_w : 0);
+    panel_h = content_h + (power_vertical() ? 0 : bar_t);
+
+    /* power strip and the content rectangle */
+    SetRect( &r_bar_base, 0, 0, panel_w, panel_h );
+    SetRect( &C, 0, 0, panel_w, panel_h );
+    switch (pos)
+    {
+    case SP_POWER_LEFT:   r_bar_base.right = bar_w; C.left = bar_w; break;
+    case SP_POWER_RIGHT:  r_bar_base.left = panel_w - bar_w; C.right = panel_w - bar_w; break;
+    case SP_POWER_TOP:    r_bar_base.bottom = bar_t; C.top = bar_t; break;
+    default:              r_bar_base.top = panel_h - bar_t; C.bottom = panel_h - bar_t; break;
+    }
+    r_bar = r_bar_base;
+    if (bar_expanded && power_vertical())          /* expanded strip overlays the content */
+    {
+        if (pos == SP_POWER_LEFT) r_bar.right = S( 240 ); else r_bar.left = panel_w - S( 240 );
+    }
+
+    /* user section on top of the content */
+    SetRectEmpty( &r_user );
+    if (user_h)
+    {
+        SetRect( &r_user, C.left, C.top, C.right, C.top + user_h );
+        C.top += user_h;
+    }
+
+    /* split the content into the list pane A and the right pane R */
+    A = R = C;
+    if (!stacked)
+    {
+        int cw_ = C.right - C.left, wa = list_col ? strip : (right_collapsed ? cw_ - strip : min( wl, cw_ - strip ));
+
+        if (layout == SP_LIST_LEFT) { A.right = C.left + wa; R.left = A.right; }
+        else                        { A.left = C.right - wa; R.right = A.left; }
+    }
+    else
+    {
+        int ch_ = C.bottom - C.top, ha = list_col ? hdr : (right_collapsed ? ch_ - hdr : ch_ * 50 / 100);
+
+        if (layout == SP_LIST_TOP) { A.bottom = C.top + ha; R.top = A.bottom; }
+        else                       { A.top = C.bottom - ha; R.bottom = A.top; }
+    }
+
+    /* list pane: header, search box, body */
+    SetRectEmpty( &r_lhdr ); SetRectEmpty( &r_lcollapse ); SetRectEmpty( &r_search ); SetRectEmpty( &r_lbody );
+    show_search = show_lbody = FALSE;
+    if (!stacked && list_col)
+    {
+        SetRect( &r_lcollapse, A.left, A.top, A.right, A.top + hdr );
+        r_lhdr = r_lcollapse;
+    }
+    else
+    {
+        int pad = S( 8 );
+
+        SetRect( &r_lhdr, A.left, A.top, A.right, A.top + hdr );
+        SetRect( &r_lcollapse, A.right - S( 32 ), A.top + S( 4 ), A.right - S( 4 ), A.top + hdr - S( 4 ));
+        if (!list_col && A.bottom - A.top > hdr + S( 60 ))
+        {
+            SetRect( &r_search, A.left + pad, A.top + hdr, A.right - pad, A.top + hdr + S( 34 ));
+            SetRect( &r_lbody, A.left, r_search.bottom + S( 8 ), A.right, A.bottom - S( 6 ));
+            show_search = show_lbody = TRUE;
+        }
+    }
+
+    /* right pane: tiles and/or links */
+    SetRectEmpty( &r_thdr ); SetRectEmpty( &r_tcollapse ); SetRectEmpty( &r_shuffle ); SetRectEmpty( &r_tbody );
+    SetRectEmpty( &r_khdr ); SetRectEmpty( &r_kbody );
+    show_tbody = show_links = FALSE;
+    {
+        RECT T = R, K = R;
+        BOOL right_strip = !stacked && right_collapsed;
+
+        if (has_tiles && has_links)
+        {
+            int total = R.bottom - R.top, ht = tiles_col ? hdr : total * 62 / 100;
+
+            if (tb_cfg.sp_pane_mode == SP_PANE_TILES_LINKS) { T.bottom = R.top + ht; K.top = T.bottom; }
+            else { int hk = tiles_col ? total - hdr : total * 38 / 100; K.bottom = R.top + hk; T.top = K.bottom; }
+        }
+        if (has_tiles)
+        {
+            SetRect( &r_thdr, T.left, T.top, T.right, T.top + hdr );
+            if (right_strip)
+                SetRect( &r_tcollapse, T.left, T.top, T.right, T.top + hdr );
+            else
+            {
+                SetRect( &r_tcollapse, T.right - S( 32 ), T.top + S( 4 ), T.right - S( 4 ), T.top + hdr - S( 4 ));
+                SetRect( &r_shuffle, T.right - S( 64 ), T.top + S( 4 ), T.right - S( 36 ), T.top + hdr - S( 4 ));
+            }
+            if (!tiles_col && T.bottom - T.top > hdr + S( 24 ))
+            {
+                SetRect( &r_tbody, T.left + S( 10 ), T.top + hdr, T.right - S( 10 ), T.bottom - S( 6 ));
+                show_tbody = TRUE;
+            }
+        }
+        if (has_links)
+        {
+            SetRect( &r_khdr, K.left, K.top, K.right, K.top + hdr );
+            if (K.bottom - K.top > hdr + S( 24 ))
+            {
+                SetRect( &r_kbody, K.left + S( 4 ), K.top + hdr, K.right - S( 4 ), K.bottom - S( 6 ));
+                show_links = TRUE;
+            }
+        }
+    }
+
+    if (mirrored())
+    {
+        mirror_rect( &r_bar_base ); mirror_rect( &r_bar ); mirror_rect( &r_user );
+        mirror_rect( &r_lhdr ); mirror_rect( &r_lcollapse ); mirror_rect( &r_search ); mirror_rect( &r_lbody );
+        mirror_rect( &r_thdr ); mirror_rect( &r_tcollapse ); mirror_rect( &r_shuffle ); mirror_rect( &r_tbody );
+        mirror_rect( &r_khdr ); mirror_rect( &r_kbody );
+    }
+
+    if (edit)
+    {
+        if (show_search)
+        {
+            int eh = S( 20 ), pad_l = S( 36 ), pad_r = S( 8 );
+
+            SetWindowPos( edit, NULL, r_search.left + pad_l, r_search.top + (r_search.bottom - r_search.top - eh) / 2,
+                          r_search.right - r_search.left - pad_l - pad_r, eh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW );
+        }
+        else ShowWindow( edit, SW_HIDE );
+    }
+    layout_cells();
+}
+
+static void position_panel(void)
+{
+    RECT bar, start;
+    int sw = GetSystemMetrics( SM_CXSCREEN ), sh = GetSystemMetrics( SM_CYSCREEN );
+    int x = 0, y = 0;
+
+    if (!taskbar_get_bar_rect( &bar )) SetRect( &bar, 0, sh - 40, sw, sh );
+    if (!taskbar_get_start_rect( &start )) start = bar;
+
+    switch (tb_cfg.edge)
+    {
+    case TB_EDGE_TOP:   x = start.left; y = bar.bottom; break;
+    case TB_EDGE_LEFT:  x = tb_cfg.sp_power_attach ? 0 : bar.right; y = start.top; break;
+    case TB_EDGE_RIGHT: x = bar.left - panel_w; y = start.top; break;
+    default:            x = start.left; y = bar.top - panel_h; break;
+    }
+    x = max( 0, min( x, sw - panel_w ));
+    y = max( 0, min( y, sh - panel_h ));
+    SetWindowPos( panel, HWND_TOPMOST, x, y, panel_w, panel_h, SWP_NOACTIVATE );
+}
+
+/* ------------------------------------------------------------------ */
+/* actions                                                              */
+/* ------------------------------------------------------------------ */
+
+static void close_panel(void)
+{
+    if (!panel) return;
+    ShowWindow( panel, SW_HIDE );
+    KillTimer( panel, TIMER_WATCH );
+    bar_expanded = FALSE;
+    tile_dragging = FALSE;
+    drag_tile = drop_tile = -1;
+    if (edit) SetWindowTextW( edit, L"" );
+    filter[0] = 0;
+}
+
+void hide_start_panel(void)
+{
+    close_panel();
+}
+
+BOOL start_panel_visible(void)
+{
+    return panel && IsWindowVisible( panel );
+}
+
+static void relayout(void)
+{
+    layout_panel();
+    if (panel && IsWindowVisible( panel )) position_panel();
+    if (panel) InvalidateRect( panel, NULL, FALSE );
+}
+
+static void launch( const WCHAR *path )
+{
+    WCHAR full[MAX_PATH];
+
+    ui_expand_path( path, full, ARRAY_SIZE(full) );
+    close_panel();
+    ShellExecuteW( NULL, L"open", full, NULL, NULL, SW_SHOWNORMAL );
+}
+
+static void launch_text( const WCHAR *text )
+{
+    WCHAR cmd[256];
+    HINSTANCE result;
+
+    lstrcpynW( cmd, text, ARRAY_SIZE(cmd) );
+    StrTrimW( cmd, L" \t" );
+    if (!cmd[0]) return;
+    close_panel();
+    result = ShellExecuteW( NULL, L"open", cmd, NULL, NULL, SW_SHOWNORMAL );
+    if ((INT_PTR)result <= 32) TRACE( "could not run %s\n", debugstr_w( cmd ));
+}
+
+static void open_special_folder( int csidl )
+{
+    WCHAR path[MAX_PATH];
+
+    if (SUCCEEDED( SHGetFolderPathW( NULL, csidl | CSIDL_FLAG_CREATE, NULL, 0, path )))
+    {
+        close_panel();
+        open_file_manager( path );
+    }
+}
+
+static void shut_down_prompt(void)
+{
+    WCHAR prompt[256];
+
+    if (!LoadStringW( NULL, IDS_EXIT_PROMPT, prompt, ARRAY_SIZE(prompt) )) return;
+    close_panel();
+    if (MessageBoxW( NULL, prompt, L"Wine", MB_YESNO | MB_ICONQUESTION | MB_SYSTEMMODAL ) == IDYES)
+        ExitWindows( 0, 0 );
+}
+
+static void run_link( const WCHAR *entry )
+{
+    WCHAR path[MAX_PATH];
+
+    if (!lstrcmpiW( entry, L"@computer" ))
+    {
+        WCHAR self[MAX_PATH];
+
+        close_panel();
+        if (GetModuleFileNameW( NULL, self, ARRAY_SIZE(self) )) ShellExecuteW( NULL, L"open", self, NULL, NULL, SW_SHOWNORMAL );
+    }
+    else if (!lstrcmpiW( entry, L"@documents" )) open_special_folder( CSIDL_PERSONAL );
+    else if (!lstrcmpiW( entry, L"@pictures" ))  open_special_folder( CSIDL_MYPICTURES );
+    else if (!lstrcmpiW( entry, L"@desktop" ))   open_special_folder( CSIDL_DESKTOPDIRECTORY );
+    else if (!lstrcmpiW( entry, L"@downloads" ))
+    {
+        if (SUCCEEDED( SHGetFolderPathW( NULL, CSIDL_PROFILE, NULL, 0, path )) && lstrlenW( path ) + 12 < MAX_PATH)
+        {
+            lstrcatW( path, L"\\Downloads" );
+            CreateDirectoryW( path, NULL );
+            close_panel();
+            open_file_manager( path );
+        }
+    }
+    else if (!lstrcmpiW( entry, L"@control" )) launch( L"control.exe" );
+    else if (!lstrcmpiW( entry, L"@settings" ))
+    {
+        close_panel();
+        show_settings_window( NULL, SETTINGS_PAGE_TASKBAR );
+    }
+    else
+    {
+        DWORD attr;
+
+        ui_expand_path( entry, path, ARRAY_SIZE(path) );
+        attr = GetFileAttributesW( path );
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
+        {
+            close_panel();
+            open_file_manager( path );
+        }
+        else launch( path );
+    }
+}
+
+static void bar_action( int idx )
+{
+    switch (idx)
+    {
+    case BAR_MENU:
+        if (power_vertical())
+        {
+            bar_expanded = !bar_expanded;
+            relayout();
+        }
+        break;
+    case BAR_USER:     open_special_folder( CSIDL_PROFILE ); break;
+    case BAR_DOCS:     open_special_folder( CSIDL_PERSONAL ); break;
+    case BAR_PICS:     open_special_folder( CSIDL_MYPICTURES ); break;
+    case BAR_SETTINGS:
+        close_panel();
+        show_settings_window( NULL, SETTINGS_PAGE_TASKBAR );
+        break;
+    case BAR_POWER:
+    {
+        HMENU menu = CreatePopupMenu();
+        RECT item;
+        POINT pt;
+        UINT flags = TPM_RIGHTBUTTON;
+        int cmd;
+
+        get_bar_item_rect( idx, &item );
+        switch (power_pos())
+        {
+        case SP_POWER_RIGHT:  pt.x = item.left;  pt.y = item.bottom; flags |= TPM_RIGHTALIGN | TPM_BOTTOMALIGN; break;
+        case SP_POWER_TOP:    pt.x = item.left;  pt.y = item.bottom; flags |= TPM_LEFTALIGN | TPM_TOPALIGN; break;
+        case SP_POWER_BOTTOM: pt.x = item.left;  pt.y = item.top;    flags |= TPM_LEFTALIGN | TPM_BOTTOMALIGN; break;
+        default:              pt.x = item.right; pt.y = item.bottom; flags |= TPM_LEFTALIGN | TPM_BOTTOMALIGN; break;
+        }
+        ClientToScreen( panel, &pt );
+        AppendMenuW( menu, MF_STRING, ID_SP_SHUTDOWN, L"Shut down (exit desktop)" );
+        menu_open = TRUE;
+        cmd = ui_track_menu( menu, flags, pt.x, pt.y, panel );
+        menu_open = FALSE;
+        DestroyMenu( menu );
+        if (cmd == ID_SP_SHUTDOWN) shut_down_prompt();
+        break;
+    }
+    }
+}
+
+static void tiles_changed(void)
+{
+    free_tile_icons();
+    relayout();
+}
+
+static void pin_to_taskbar( const WCHAR *path )
+{
+    if (tb_pin_add( path )) tb_settings_apply();
+}
+
+static void show_row_menu( int entry, POINT screen )
+{
+    HMENU menu = CreatePopupMenu();
+    int cmd;
+    WCHAR path[MAX_PATH];
+
+    lstrcpyW( path, entries[entry].path );
+    AppendMenuW( menu, MF_STRING, ID_SP_OPEN, L"Open" );
+    AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+    AppendMenuW( menu, MF_STRING, ID_SP_PIN_START, L"Pin to Start" );
+    AppendMenuW( menu, MF_STRING, ID_SP_PIN_TASKBAR, L"Pin to taskbar" );
+
+    menu_open = TRUE;
+    cmd = ui_track_menu( menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, screen.x, screen.y, panel );
+    menu_open = FALSE;
+    DestroyMenu( menu );
+
+    switch (cmd)
+    {
+    case ID_SP_OPEN:        launch( path ); break;
+    case ID_SP_PIN_START:   if (tb_tile_add( path )) tiles_changed(); break;
+    case ID_SP_PIN_TASKBAR: pin_to_taskbar( path ); break;
+    }
+}
+
+static void show_tile_menu( int t, POINT screen )
+{
+    static const WCHAR *const shape_names[] = { L"Square (level 1-8)", L"Rectangle vertical (level 1-5)", L"Rectangle horizontal (level 1-5)" };
+    HMENU menu = CreatePopupMenu(), size = CreatePopupMenu(), sub[3];
+    WCHAR path[MAX_PATH], label[32];
+    int cmd, shape, level, cur_shape = tb_cfg.tiles[t].shape, cur_level = tb_cfg.tiles[t].level;
+
+    lstrcpyW( path, tb_cfg.tiles[t].path );
+    for (shape = 0; shape < 3; shape++)
+    {
+        sub[shape] = CreatePopupMenu();
+        for (level = 1; level <= TILE_MAX_LEVEL( shape ); level++)
+        {
+            wsprintfW( label, L"Level %d", level );
+            AppendMenuW( sub[shape], MF_STRING | (shape == cur_shape && level == cur_level ? MF_CHECKED : 0),
+                         ID_SP_SIZE_BASE + shape * 10 + level, label );
+        }
+        AppendMenuW( size, MF_POPUP, (UINT_PTR)sub[shape], shape_names[shape] );
+    }
+
+    AppendMenuW( menu, MF_STRING, ID_SP_OPEN, L"Open" );
+    AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+    AppendMenuW( menu, MF_POPUP, (UINT_PTR)size, L"Size" );
+    AppendMenuW( menu, MF_STRING, ID_SP_RANDCOLOR, L"Random colour" );
+    AppendMenuW( menu, MF_STRING, ID_SP_CHOOSECOLOR, L"Choose colour..." );
+    AppendMenuW( menu, MF_STRING | (tb_cfg.tiles[t].has_color ? 0 : MF_GRAYED), ID_SP_AUTOCOLOR, L"Automatic colour" );
+    AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+    AppendMenuW( menu, MF_STRING, ID_SP_UNPIN_START, L"Unpin from Start" );
+    AppendMenuW( menu, MF_STRING, ID_SP_PIN_TASKBAR, L"Pin to taskbar" );
+    AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+    AppendMenuW( menu, MF_STRING | (t == 0 ? MF_GRAYED : 0), ID_SP_MOVE_EARLIER, L"Move earlier" );
+    AppendMenuW( menu, MF_STRING | (t == tb_cfg.tile_count - 1 ? MF_GRAYED : 0), ID_SP_MOVE_LATER, L"Move later" );
+
+    menu_open = TRUE;
+    cmd = ui_track_menu( menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, screen.x, screen.y, panel );
+    menu_open = FALSE;
+    DestroyMenu( menu );
+
+    if (cmd >= ID_SP_SIZE_BASE + 1 && cmd <= ID_SP_SIZE_BASE + 25)
+    {
+        shape = (cmd - ID_SP_SIZE_BASE) / 10;
+        level = (cmd - ID_SP_SIZE_BASE) % 10;
+        if (shape >= 0 && shape <= 2 && level >= 1 && level <= TILE_MAX_LEVEL( shape ))
+        {
+            tb_cfg.tiles[t].shape = shape;
+            tb_cfg.tiles[t].level = level;
+            tb_tiles_save();
+            tiles_changed();
+        }
+        return;
+    }
+    switch (cmd)
+    {
+    case ID_SP_OPEN:          launch( path ); return;
+    case ID_SP_UNPIN_START:   tb_tile_remove( t ); break;
+    case ID_SP_PIN_TASKBAR:   pin_to_taskbar( path ); return;
+    case ID_SP_RANDCOLOR:
+        tb_cfg.tiles[t].has_color = TRUE;
+        tb_cfg.tiles[t].color = ui_hash_color( GetTickCount() * 2654435761u + (UINT)t );
+        tb_tiles_save();
+        break;
+    case ID_SP_CHOOSECOLOR:
+    {
+        COLORREF c = tile_colors[t];
+
+        if (!ui_choose_color( panel, &c )) return;
+        tb_cfg.tiles[t].has_color = TRUE;
+        tb_cfg.tiles[t].color = c;
+        tb_tiles_save();
+        break;
+    }
+    case ID_SP_AUTOCOLOR:     tb_cfg.tiles[t].has_color = FALSE; tb_tiles_save(); break;
+    case ID_SP_MOVE_EARLIER:  tb_tile_move( t, -1 ); break;
+    case ID_SP_MOVE_LATER:    tb_tile_move( t, +1 ); break;
+    default: return;
+    }
+    tiles_changed();
+}
+
+/* ------------------------------------------------------------------ */
+/* painting                                                             */
+/* ------------------------------------------------------------------ */
+
+static BOOL pt_in( const RECT *rc, int x, int y )
+{
+    return x >= rc->left && x < rc->right && y >= rc->top && y < rc->bottom;
+}
+
+static void fill_clipped( const RECT *rc, const RECT *clip, COLORREF color, int alpha )
+{
+    RECT r;
+
+    if (IntersectRect( &r, rc, clip )) ui_fill( &cv, &r, color, alpha );
+}
+
+static BOOL is_hot( int kind, int index )
+{
+    return hot.kind == kind && hot.index == index;
+}
+
+static int selected_entry(void)
+{
+    return sel_vis >= 0 && sel_vis < n_vis ? vis[sel_vis] : -1;
+}
+
+static void section_title( HDC hdc, const RECT *hdr, const RECT *btn_zone, const WCHAR *text, COLORREF fg )
+{
+    RECT t = *hdr;
+    HGDIOBJ old = SelectObject( hdc, font_head );
+
+    t.left += S( 14 );
+    t.right = btn_zone && !IsRectEmpty( btn_zone ) ? btn_zone->left - S( 4 ) : hdr->right - S( 8 );
+    if (mirrored() && !IsRectEmpty( hdr ))
+    {
+        t.left = hdr->left + S( 8 );
+        t.right = hdr->right - S( 14 );
+    }
+    SetTextColor( hdc, fg );
+    DrawTextW( hdc, text, -1, &t, (mirrored() ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX );
+    SelectObject( hdc, old );
+}
+
+static void paint_panel( HDC hdc )
+{
+    COLORREF bg = panel_bg(), fg = tb_text_color(), dim = ui_blend( fg, bg, 45 );
+    COLORREF bar_bg = ui_blend( bg, ui_luma( bg ) > 150 ? RGB(255,255,255) : RGB(0,0,0), 12 );
+    BOOL light = ui_luma( bg ) > 150, avatar_pic = FALSE, tiles_mode = tb_cfg.sp_list_mode == SP_VIEW_TILES;
+    int avatar_x = 0, avatar_y = 0, avatar_size = 0;
+    RECT all, r, clip;
+    HGDIOBJ old_font;
+    int i, y;
+
+    if (!ui_canvas_resize( &cv, panel_w, panel_h )) return;
+    SetRect( &all, 0, 0, panel_w, panel_h );
+    ui_fill( &cv, &all, bg, 255 );
+    ui_fill( &cv, &r_bar, bar_bg, 255 );
+    if (bar_expanded && power_vertical()) ui_fill( &cv, &r_bar, bg, 40 );
+
+    /* ---- user section ---- */
+    if (!IsRectEmpty( &r_user ))
+    {
+        avatar_size = S( tb_cfg.sp_user_size );
+        avatar_x = mirrored() ? r_user.right - S( 12 ) - avatar_size : r_user.left + S( 12 );
+        avatar_y = r_user.top + (r_user.bottom - r_user.top - avatar_size) / 2;
+        if (is_hot( HIT_USER, 0 )) ui_fill( &cv, &r_user, fg, 18 );
+        avatar_pic = draw_avatar( avatar_x, avatar_y, avatar_size );
+    }
+
+    /* ---- section headers and buttons ---- */
+    {
+        const RECT *hdrs[3] = { &r_lhdr, &r_thdr, &r_khdr };
+
+        for (i = 0; i < 3; i++)
+            if (!IsRectEmpty( hdrs[i] )) ui_fill( &cv, hdrs[i], fg, 9 );
+    }
+    if (is_hot( HIT_LCOLLAPSE, 0 )) ui_fill( &cv, &r_lcollapse, fg, 30 );
+    if (is_hot( HIT_TCOLLAPSE, 0 )) ui_fill( &cv, &r_tcollapse, fg, 30 );
+    if (is_hot( HIT_SHUFFLE, 0 ))   ui_fill( &cv, &r_shuffle, fg, 30 );
+
+    for (i = 0; i < BAR_COUNT; i++)
+    {
+        get_bar_item_rect( i, &r );
+        if (is_hot( HIT_BAR, i )) ui_fill( &cv, &r, fg, 30 );
+    }
+
+    /* ---- search box ---- */
+    if (show_search)
+    {
+        ui_fill( &cv, &r_search, box_bg(), 255 );
+        r = r_search;
+        r.bottom = r.top + 2;
+        ui_fill( &cv, &r, tb_cfg.accent, 255 );
+    }
+
+    /* ---- app list: highlights and coloured tiles ---- */
+    if (show_lbody)
+        for (i = 0; i < n_cells; i++)
+        {
+            const struct cell *c = &cells[i];
+
+            if (c->kind != CELL_APP) continue;
+            if (tiles_mode)
+            {
+                RECT box = c->rc;
+
+                InflateRect( &box, -1, -1 );
+                fill_clipped( &box, &r_lbody, entry_color( c->index ), 255 );
+                if (is_hot( HIT_APP, c->index )) fill_clipped( &box, &r_lbody, RGB(255,255,255), 40 );
+                if (c->index == selected_entry()) fill_clipped( &box, &r_lbody, RGB(255,255,255), 70 );
+            }
+            else if (is_hot( HIT_APP, c->index ) || c->index == selected_entry())
+                fill_clipped( &c->rc, &r_lbody, fg, c->index == selected_entry() ? 40 : 26 );
+        }
+
+    /* ---- pinned tiles ---- */
+    if (show_tbody)
+        for (i = 0; i < tb_cfg.tile_count; i++)
+        {
+            if (!IntersectRect( &clip, &tile_rc[i], &r_tbody )) continue;
+            tile_icon( i );
+            fill_clipped( &tile_rc[i], &r_tbody, tile_colors[i], tile_dragging && i == drag_tile ? 110 : 255 );
+            if (is_hot( HIT_TILE, i ) && !tile_dragging)
+            {
+                RECT e;
+                int b = max( 1, S( 2 ) );
+
+                e = tile_rc[i]; e.bottom = e.top + b;  fill_clipped( &e, &r_tbody, RGB(255,255,255), 190 );
+                e = tile_rc[i]; e.top = e.bottom - b;  fill_clipped( &e, &r_tbody, RGB(255,255,255), 190 );
+                e = tile_rc[i]; e.right = e.left + b;  fill_clipped( &e, &r_tbody, RGB(255,255,255), 190 );
+                e = tile_rc[i]; e.left = e.right - b;  fill_clipped( &e, &r_tbody, RGB(255,255,255), 190 );
+            }
+        }
+    if (tile_dragging && drop_tile >= 0 && drop_tile < tb_cfg.tile_count && drop_tile != drag_tile)
+    {
+        RECT m = tile_rc[drop_tile];
+        BOOL after = drop_tile > drag_tile;
+
+        if (after) m.left = m.right - S( 3 ); else m.right = m.left + S( 3 );
+        fill_clipped( &m, &r_tbody, tb_cfg.accent, 255 );
+    }
+
+    /* ---- links ---- */
+    if (show_links)
+        for (i = 0; i < tb_cfg.link_count; i++)
+            if (is_hot( HIT_LINK, i )) fill_clipped( &link_rc[i], &r_kbody, fg, 26 );
+
+    /* ---- list scrollbar ---- */
+    if (show_lbody && list_max_scroll() > 0)
+    {
+        int view = r_lbody.bottom - r_lbody.top, thumb_h = max( S( 24 ), view * view / max( 1, app_content_h ));
+        int thumb_y = r_lbody.top + (view - thumb_h) * list_scroll / list_max_scroll(), w = S( 4 );
+
+        if (mirrored()) SetRect( &r, r_lbody.left + 1, thumb_y, r_lbody.left + 1 + w, thumb_y + thumb_h );
+        else SetRect( &r, r_lbody.right - w - 1, thumb_y, r_lbody.right - 1, thumb_y + thumb_h );
+        ui_fill( &cv, &r, fg, sb_dragging ? 150 : 80 );
+    }
+    GdiFlush();
+
+    /* ================= GDI pass: glyphs, icons, text ================= */
+    SetBkMode( cv.dc, TRANSPARENT );
+
+    for (i = 0; i < BAR_COUNT; i++)
+    {
+        int gx, gy;
+
+        get_bar_item_rect( i, &r );
+        gx = (r.left + r.right) / 2;
+        gy = (r.top + r.bottom) / 2;
+        if (power_vertical() && bar_expanded) gx = mirrored() ? r.right - S( 24 ) : r.left + S( 24 );
+        ui_draw_glyph( cv.dc, bar_glyph( i ), gx, gy, S( 20 ), fg );
+        if (bar_expanded && power_vertical())
+        {
+            RECT t = r;
+
+            if (mirrored()) { t.right = gx - S( 26 ); t.left += S( 8 ); }
+            else { t.left = gx + S( 26 ); t.right -= S( 8 ); }
+            SetTextColor( cv.dc, fg );
+            old_font = SelectObject( cv.dc, i == BAR_MENU ? font_head : font_ui );
+            DrawTextW( cv.dc, bar_label( i ), -1, &t, (mirrored() ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
+            SelectObject( cv.dc, old_font );
+        }
+    }
+
+    if (!IsRectEmpty( &r_user ))
+    {
+        WCHAR name[96];
+        RECT t = r_user;
+        int ns = max( 10, tb_cfg.sp_user_name_size );
+        HFONT nf = ui_create_font( S( ns ), FW_SEMIBOLD );
+
+        if (!avatar_pic)
+            ui_draw_glyph( cv.dc, GLYPH_USER, avatar_x + avatar_size / 2, avatar_y + avatar_size / 2, avatar_size * 6 / 10, RGB(255,255,255) );
+        user_display_name( name, ARRAY_SIZE(name) );
+        if (mirrored()) { t.right = avatar_x - S( 12 ); t.left += S( 8 ); }
+        else { t.left = avatar_x + avatar_size + S( 12 ); t.right -= S( 8 ); }
+        SetTextColor( cv.dc, fg );
+        old_font = SelectObject( cv.dc, nf );
+        DrawTextW( cv.dc, name, -1, &t, (mirrored() ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX );
+        SelectObject( cv.dc, old_font );
+        DeleteObject( nf );
+    }
+
+    /* headers */
+    if (!IsRectEmpty( &r_lhdr ))
+    {
+        BOOL strip = !IsRectEmpty( &r_lcollapse ) && r_lcollapse.right - r_lcollapse.left > S( 36 );
+
+        if (!strip) section_title( cv.dc, &r_lhdr, &r_lcollapse, L"All apps", fg );
+        ui_draw_glyph( cv.dc, chevron_for( TRUE, tb_cfg.sp_list_collapsed ), (r_lcollapse.left + r_lcollapse.right) / 2,
+                       (r_lcollapse.top + r_lcollapse.bottom) / 2, S( 16 ), fg );
+    }
+    if (!IsRectEmpty( &r_thdr ))
+    {
+        BOOL strip = !IsRectEmpty( &r_tcollapse ) && r_tcollapse.right - r_tcollapse.left > S( 36 );
+
+        if (!strip) section_title( cv.dc, &r_thdr, &r_shuffle, L"Tiles", fg );
+        ui_draw_glyph( cv.dc, chevron_for( FALSE, tb_cfg.sp_tiles_collapsed ), (r_tcollapse.left + r_tcollapse.right) / 2,
+                       (r_tcollapse.top + r_tcollapse.bottom) / 2, S( 16 ), fg );
+        if (!IsRectEmpty( &r_shuffle ))
+            ui_draw_glyph( cv.dc, GLYPH_SHUFFLE, (r_shuffle.left + r_shuffle.right) / 2, (r_shuffle.top + r_shuffle.bottom) / 2, S( 16 ), fg );
+    }
+    if (!IsRectEmpty( &r_khdr )) section_title( cv.dc, &r_khdr, NULL, L"Links", fg );
+
+    if (show_search)
+        ui_draw_glyph( cv.dc, GLYPH_SEARCH, mirrored() ? r_search.right - S( 20 ) : r_search.left + S( 20 ),
+                       (r_search.top + r_search.bottom) / 2, S( 18 ), RGB(70,70,70) );
+
+    /* app cells */
+    if (show_lbody)
+    {
+        SaveDC( cv.dc );
+        IntersectClipRect( cv.dc, r_lbody.left, r_lbody.top, r_lbody.right, r_lbody.bottom );
+        for (i = 0; i < n_cells; i++)
+        {
+            const struct cell *c = &cells[i];
+            const struct app_entry *e = &entries[c->index];
+
+            if (c->rc.bottom < r_lbody.top || c->rc.top > r_lbody.bottom) continue;
+            if (c->kind == CELL_HEADER)
+            {
+                WCHAR letter[2] = { c->letter, 0 };
+                RECT t = c->rc;
+
+                t.left += S( 16 ); t.right -= S( 8 );
+                SetTextColor( cv.dc, light ? RGB(0,100,190) : tb_cfg.accent );
+                old_font = SelectObject( cv.dc, font_head );
+                DrawTextW( cv.dc, letter, -1, &t, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX );
+                SelectObject( cv.dc, old_font );
+            }
+            else if (tiles_mode)
+            {
+                int w = c->rc.right - c->rc.left, h = c->rc.bottom - c->rc.top;
+                int isz = max( S( 16 ), min( S( 96 ), min( w, h ) * 55 / 100 ));
+                RECT t = c->rc;
+
+                DrawIconEx( cv.dc, (c->rc.left + c->rc.right - isz) / 2, c->rc.top + (h - isz) / 2 - (h >= S( 72 ) ? S( 8 ) : 0),
+                            entry_icon( c->index ), isz, isz, 0, NULL, DI_NORMAL );
+                if (w >= S( 64 ) && h >= S( 64 ))
+                {
+                    t.left += S( 6 ); t.right -= S( 4 ); t.bottom -= S( 4 );
+                    SetTextColor( cv.dc, RGB(255,255,255) );
+                    old_font = SelectObject( cv.dc, font_small );
+                    DrawTextW( cv.dc, e->name, -1, &t, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX );
+                    SelectObject( cv.dc, old_font );
+                }
+            }
+            else if (tb_cfg.sp_list_mode == SP_VIEW_GRID4 || tb_cfg.sp_list_mode == SP_VIEW_GRID5)
+            {
+                RECT t = c->rc;
+                int isz = S( 32 );
+
+                DrawIconEx( cv.dc, (c->rc.left + c->rc.right - isz) / 2, c->rc.top + S( 8 ), entry_icon( c->index ), isz, isz, 0, NULL, DI_NORMAL );
+                t.left += 2; t.right -= 2; t.top += S( 46 ); t.bottom -= 2;
+                SetTextColor( cv.dc, fg );
+                old_font = SelectObject( cv.dc, font_small );
+                DrawTextW( cv.dc, e->name, -1, &t, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX );
+                SelectObject( cv.dc, old_font );
+            }
+            else   /* list and two columns */
+            {
+                int isz = S( 24 ), h = c->rc.bottom - c->rc.top;
+                int ix = mirrored() ? c->rc.right - S( 10 ) - isz : c->rc.left + S( 10 );
+                RECT t = c->rc;
+
+                DrawIconEx( cv.dc, ix, c->rc.top + (h - isz) / 2, entry_icon( c->index ), isz, isz, 0, NULL, DI_NORMAL );
+                if (mirrored()) { t.right = ix - S( 10 ); t.left += S( 8 ); }
+                else { t.left = ix + isz + S( 10 ); t.right -= S( 8 ); }
+                SetTextColor( cv.dc, fg );
+                old_font = SelectObject( cv.dc, font_ui );
+                DrawTextW( cv.dc, e->name, -1, &t, (mirrored() ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX );
+                SelectObject( cv.dc, old_font );
+            }
+        }
+        if (!n_vis)
+        {
+            RECT t = r_lbody;
+
+            t.top += S( 12 );
+            SetTextColor( cv.dc, dim );
+            old_font = SelectObject( cv.dc, font_ui );
+            DrawTextW( cv.dc, filter[0] ? L"No matching apps. Press Enter to run what you typed." : L"No apps found.", -1, &t,
+                       DT_CENTER | DT_WORDBREAK | DT_NOPREFIX );
+            SelectObject( cv.dc, old_font );
+        }
+        RestoreDC( cv.dc, -1 );
+    }
+
+    /* pinned tiles */
+    if (show_tbody)
+    {
+        SaveDC( cv.dc );
+        IntersectClipRect( cv.dc, r_tbody.left, r_tbody.top, r_tbody.right, r_tbody.bottom );
+        for (i = 0; i < tb_cfg.tile_count; i++)
+        {
+            RECT t = tile_rc[i];
+            int w = t.right - t.left, h = t.bottom - t.top;
+            int isz = max( S( 16 ), min( S( 96 ), min( w, h ) * 55 / 100 ));
+            WCHAR name[96];
+
+            if (!IntersectRect( &r, &tile_rc[i], &r_tbody )) continue;
+            if (tile_icons[i])
+                DrawIconEx( cv.dc, (t.left + t.right - isz) / 2, t.top + (h - isz) / 2 - (h >= S( 72 ) ? S( 8 ) : 0),
+                            tile_icons[i], isz, isz, 0, NULL, DI_NORMAL );
+            if (w >= S( 64 ) && h >= S( 64 ))
+            {
+                ui_display_name( tb_cfg.tiles[i].path, name, ARRAY_SIZE(name) );
+                t.left += S( 8 ); t.right -= S( 6 ); t.bottom -= S( 6 );
+                SetTextColor( cv.dc, RGB(255,255,255) );
+                old_font = SelectObject( cv.dc, font_small );
+                DrawTextW( cv.dc, name, -1, &t, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX );
+                SelectObject( cv.dc, old_font );
+            }
+        }
+        RestoreDC( cv.dc, -1 );
+    }
+
+    /* links */
+    if (show_links)
+    {
+        SaveDC( cv.dc );
+        IntersectClipRect( cv.dc, r_kbody.left, r_kbody.top, r_kbody.right, r_kbody.bottom );
+        for (i = 0; i < tb_cfg.link_count; i++)
+        {
+            WCHAR label[96];
+            int glyph;
+            RECT t = link_rc[i];
+            int gx = mirrored() ? t.right - S( 22 ) : t.left + S( 22 );
+
+            if (t.bottom < r_kbody.top || t.top > r_kbody.bottom) continue;
+            link_label( tb_cfg.links[i], label, ARRAY_SIZE(label), &glyph );
+            ui_draw_glyph( cv.dc, glyph, gx, (t.top + t.bottom) / 2, S( 18 ), fg );
+            if (mirrored()) { t.right = gx - S( 20 ); t.left += S( 8 ); }
+            else { t.left = gx + S( 20 ); t.right -= S( 8 ); }
+            SetTextColor( cv.dc, fg );
+            old_font = SelectObject( cv.dc, font_ui );
+            DrawTextW( cv.dc, label, -1, &t, (mirrored() ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX );
+            SelectObject( cv.dc, old_font );
+        }
+        RestoreDC( cv.dc, -1 );
+    }
+
+    /* the tile being dragged follows the pointer */
+    if (tile_dragging && drag_tile >= 0 && drag_tile < tb_cfg.tile_count)
+    {
+        RECT g = tile_rc[drag_tile];
+        int w = g.right - g.left, h = g.bottom - g.top;
+
+        OffsetRect( &g, drag_cursor.x - (drag_origin.x), drag_cursor.y - (drag_origin.y) );
+        GdiFlush();
+        {
+            RECT box;
+            IntersectRect( &box, &g, &all );
+            ui_fill( &cv, &box, tile_colors[drag_tile], 200 );
+        }
+        GdiFlush();
+        if (tile_icons[drag_tile])
+        {
+            int isz = max( S( 16 ), min( S( 96 ), min( w, h ) * 55 / 100 ));
+            DrawIconEx( cv.dc, (g.left + g.right - isz) / 2, g.top + (h - isz) / 2, tile_icons[drag_tile], isz, isz, 0, NULL, DI_NORMAL );
+        }
+    }
+
+    BitBlt( hdc, 0, 0, panel_w, panel_h, cv.dc, 0, 0, SRCCOPY );
+    (void)y;
+}
+
+/* ------------------------------------------------------------------ */
+/* input                                                                */
+/* ------------------------------------------------------------------ */
+
+static struct hit hit_test( int x, int y )
+{
+    struct hit h = { HIT_NONE, -1 };
+    int i;
+
+    for (i = 0; i < BAR_COUNT; i++)
+    {
+        RECT r;
+
+        get_bar_item_rect( i, &r );
+        if (pt_in( &r, x, y )) { h.kind = HIT_BAR; h.index = i; return h; }
+    }
+    if (bar_expanded && power_vertical() && pt_in( &r_bar, x, y )) { h.kind = HIT_BAR; return h; }
+    if (!IsRectEmpty( &r_user ) && pt_in( &r_user, x, y )) { h.kind = HIT_USER; h.index = 0; return h; }
+    if (!IsRectEmpty( &r_lcollapse ) && pt_in( &r_lcollapse, x, y )) { h.kind = HIT_LCOLLAPSE; h.index = 0; return h; }
+    if (!IsRectEmpty( &r_shuffle ) && pt_in( &r_shuffle, x, y )) { h.kind = HIT_SHUFFLE; h.index = 0; return h; }
+    if (!IsRectEmpty( &r_tcollapse ) && pt_in( &r_tcollapse, x, y )) { h.kind = HIT_TCOLLAPSE; h.index = 0; return h; }
+
+    if (show_lbody && pt_in( &r_lbody, x, y ))
+        for (i = n_cells - 1; i >= 0; i--)
+            if (cells[i].kind == CELL_APP && pt_in( &cells[i].rc, x, y ))
+            {
+                h.kind = HIT_APP;
+                h.index = cells[i].index;
+                return h;
+            }
+    if (show_tbody && pt_in( &r_tbody, x, y ))
+        for (i = 0; i < tb_cfg.tile_count; i++)
+            if (pt_in( &tile_rc[i], x, y )) { h.kind = HIT_TILE; h.index = i; return h; }
+    if (show_links && pt_in( &r_kbody, x, y ))
+        for (i = 0; i < tb_cfg.link_count; i++)
+            if (pt_in( &link_rc[i], x, y )) { h.kind = HIT_LINK; h.index = i; return h; }
+    return h;
+}
+
+static void do_shuffle(void)
+{
+    tb_tiles_shuffle();            /* new random size, order and colour; the seed also reshuffles the app tiles */
+    free_tile_icons();
+    relayout();
+}
+
+static void activate( const struct hit *h )
+{
+    switch (h->kind)
+    {
+    case HIT_BAR:
+        if (h->index >= 0) bar_action( h->index );
+        break;
+    case HIT_USER:
+        close_panel();
+        show_settings_window( NULL, SETTINGS_PAGE_START );
+        break;
+    case HIT_LCOLLAPSE:
+        tb_cfg.sp_list_collapsed = !tb_cfg.sp_list_collapsed;
+        tb_settings_save();
+        relayout();
+        break;
+    case HIT_TCOLLAPSE:
+        tb_cfg.sp_tiles_collapsed = !tb_cfg.sp_tiles_collapsed;
+        tb_settings_save();
+        relayout();
+        break;
+    case HIT_SHUFFLE:
+        do_shuffle();
+        break;
+    case HIT_APP:
+        if (h->index >= 0 && h->index < n_entries) launch( entries[h->index].path );
+        break;
+    case HIT_TILE:
+        if (h->index >= 0 && h->index < tb_cfg.tile_count) launch( tb_cfg.tiles[h->index].path );
+        break;
+    case HIT_LINK:
+        if (h->index >= 0 && h->index < tb_cfg.link_count) run_link( tb_cfg.links[h->index] );
+        break;
+    }
+}
+
+static void ensure_selection_visible(void)
+{
+    int e = selected_entry(), i;
+
+    if (e < 0 || !show_lbody) return;
+    for (i = 0; i < n_cells; i++)
+    {
+        if (cells[i].kind != CELL_APP || cells[i].index != e) continue;
+        if (cells[i].rc.top < r_lbody.top) list_scroll -= r_lbody.top - cells[i].rc.top;
+        else if (cells[i].rc.bottom > r_lbody.bottom) list_scroll += cells[i].rc.bottom - r_lbody.bottom;
+        layout_cells();
+        return;
+    }
+}
+
+static void move_selection( int dir )
+{
+    int mode = tb_cfg.sp_list_mode;
+    int cols = mode == SP_VIEW_2COL ? 2 : (mode == SP_VIEW_GRID4 ? 4 : (mode == SP_VIEW_GRID5 ? 5 : 1));
+
+    if (!n_vis) return;
+    if (sel_vis < 0) sel_vis = dir > 0 ? 0 : n_vis - 1;
+    else sel_vis = max( 0, min( n_vis - 1, sel_vis + dir * cols ));
+    ensure_selection_visible();
+    if (panel) InvalidateRect( panel, NULL, FALSE );
+}
+
+static void commit_selection(void)
+{
+    int e = selected_entry();
+
+    if (e >= 0) launch( entries[e].path );
+    else if (filter[0] && !n_vis) launch_text( filter );
+}
+
+static LRESULT CALLBACK edit_subproc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    switch (msg)
+    {
+    case WM_KEYDOWN:
+        switch (wp)
+        {
+        case VK_DOWN:   move_selection( +1 ); return 0;
+        case VK_UP:     move_selection( -1 ); return 0;
+        case VK_RETURN: commit_selection(); return 0;
+        case VK_ESCAPE: close_panel(); return 0;
+        }
+        break;
+    case WM_CHAR:
+        if (wp == VK_RETURN || wp == VK_ESCAPE) return 0;
+        break;
+    }
+    return CallWindowProcW( edit_orig, hwnd, msg, wp, lp );
+}
+
+static void free_fonts_and_brush(void)
+{
+    if (font_ui) DeleteObject( font_ui );
+    if (font_small) DeleteObject( font_small );
+    if (font_head) DeleteObject( font_head );
+    if (font_title) DeleteObject( font_title );
+    if (box_brush) DeleteObject( box_brush );
+    font_ui = font_small = font_head = font_title = NULL;
+    box_brush = NULL;
+}
+
+static void create_fonts_and_brush(void)
+{
+    free_fonts_and_brush();
+    font_ui    = ui_create_font( S( 14 ), FW_NORMAL );
+    font_small = ui_create_font( S( 12 ), FW_NORMAL );
+    font_head  = ui_create_font( S( 13 ), FW_SEMIBOLD );
+    font_title = ui_create_font( S( 16 ), FW_SEMIBOLD );
+    box_brush  = CreateSolidBrush( box_bg() );
+}
+
+static void watch_panel(void)
+{
+    POINT pt;
+    RECT rc, bar;
+    HWND fg;
+
+    if (!start_panel_visible() || menu_open) return;
+    if (GetTickCount() - show_tick < SHOW_GRACE_MS) return;
+
+    fg = GetForegroundWindow();
+    if (fg && fg != panel && GetAncestor( fg, GA_ROOT ) != panel && GetAncestor( fg, GA_ROOTOWNER ) != panel)
+    {
+        close_panel();
+        return;
+    }
+    if ((GetAsyncKeyState( VK_LBUTTON ) | GetAsyncKeyState( VK_RBUTTON )) & 0x8000)
+    {
+        GetCursorPos( &pt );
+        GetWindowRect( panel, &rc );
+        if (!PtInRect( &rc, pt ) && !(taskbar_get_bar_rect( &bar ) && PtInRect( &bar, pt )))
+            close_panel();
+    }
+}
+
+static void update_hover( int x, int y )
+{
+    struct hit h = hit_test( x, y );
+
+    if (h.kind != hot.kind || h.index != hot.index)
+    {
+        hot = h;
+        InvalidateRect( panel, NULL, FALSE );
+    }
+}
+
+static BOOL in_scrollbar( int x, int y )
+{
+    RECT sb = r_lbody;
+
+    if (!show_lbody || list_max_scroll() <= 0) return FALSE;
+    if (mirrored()) sb.right = sb.left + S( 12 ); else sb.left = sb.right - S( 12 );
+    return pt_in( &sb, x, y );
+}
+
+static void drag_scrollbar( int y )
+{
+    int view = r_lbody.bottom - r_lbody.top, thumb_h = max( S( 24 ), view * view / max( 1, app_content_h ));
+    int range = max( 1, view - thumb_h );
+
+    list_scroll = (y - r_lbody.top - sb_grab) * list_max_scroll() / range;
+    layout_cells();
+    InvalidateRect( panel, NULL, FALSE );
+}
+
+static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    switch (msg)
+    {
+    case WM_CREATE:
+    {
+        WCHAR hint[64];
+
+        create_fonts_and_brush();
+        edit = CreateWindowExW( 0, L"EDIT", NULL, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10,
+                                hwnd, (HMENU)ID_SEARCH_EDIT, GetModuleHandleW( NULL ), NULL );
+        if (edit)
+        {
+            SendMessageW( edit, WM_SETFONT, (WPARAM)font_ui, TRUE );
+            if (LoadStringW( NULL, IDS_SEARCH_HINT, hint, ARRAY_SIZE(hint) ))
+                SendMessageW( edit, EM_SETCUEBANNER, TRUE, (LPARAM)hint );
+            SendMessageW( edit, EM_SETLIMITTEXT, ARRAY_SIZE(filter) - 1, 0 );
+            edit_orig = (WNDPROC)SetWindowLongPtrW( edit, GWLP_WNDPROC, (LONG_PTR)edit_subproc );
+        }
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint( hwnd, &ps );
+
+        paint_panel( hdc );
+        EndPaint( hwnd, &ps );
+        return 0;
+    }
+
+    case WM_CTLCOLOREDIT:
+        if ((HWND)lp == edit)
+        {
+            SetTextColor( (HDC)wp, RGB(20,20,20) );
+            SetBkColor( (HDC)wp, box_bg() );
+            return (LRESULT)box_brush;
+        }
+        break;
+
+    case WM_COMMAND:
+        if (LOWORD( wp ) == ID_SEARCH_EDIT && HIWORD( wp ) == EN_CHANGE)
+        {
+            GetWindowTextW( edit, filter, ARRAY_SIZE(filter) );
+            apply_filter();
+            layout_cells();
+            InvalidateRect( hwnd, NULL, FALSE );
+        }
+        return 0;
+
+    case WM_MEASUREITEM:
+    case WM_DRAWITEM:
+    {
+        LRESULT res;
+
+        if (ui_menu_handle( msg, lp, &res )) return res;
+        break;
+    }
+
+    case WM_LBUTTONDOWN:
+    {
+        int x = (short)LOWORD( lp ), y = (short)HIWORD( lp );
+
+        if (in_scrollbar( x, y ))
+        {
+            int view = r_lbody.bottom - r_lbody.top, thumb_h = max( S( 24 ), view * view / max( 1, app_content_h ));
+            int thumb_y = r_lbody.top + (view - thumb_h) * list_scroll / max( 1, list_max_scroll() );
+
+            sb_grab = (y >= thumb_y && y < thumb_y + thumb_h) ? y - thumb_y : thumb_h / 2;
+            sb_dragging = TRUE;
+            SetCapture( hwnd );
+            drag_scrollbar( y );
+        }
+        else
+        {
+            struct hit h = hit_test( x, y );
+
+            if (h.kind == HIT_TILE)             /* a click, or the start of a drag */
+            {
+                drag_tile = h.index;
+                drop_tile = -1;
+                tile_dragging = FALSE;
+                drag_origin.x = drag_cursor.x = x;
+                drag_origin.y = drag_cursor.y = y;
+                SetCapture( hwnd );
+            }
+        }
+        return 0;
+    }
+
+    case WM_MOUSEMOVE:
+    {
+        int x = (short)LOWORD( lp ), y = (short)HIWORD( lp );
+
+        if (!tracking)
+        {
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+            if (TrackMouseEvent( &tme )) tracking = TRUE;
+        }
+        if (sb_dragging) { drag_scrollbar( y ); return 0; }
+        if (drag_tile >= 0)
+        {
+            int i;
+
+            drag_cursor.x = x;
+            drag_cursor.y = y;
+            if (!tile_dragging && (abs( x - drag_origin.x ) > DRAG_START || abs( y - drag_origin.y ) > DRAG_START))
+                tile_dragging = TRUE;
+            if (tile_dragging)
+            {
+                for (i = 0; i < tb_cfg.tile_count; i++)
+                    if (i != drag_tile && pt_in( &tile_rc[i], x, y )) { drop_tile = i; break; }
+                InvalidateRect( hwnd, NULL, FALSE );
+            }
+            return 0;
+        }
+        update_hover( x, y );
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        tracking = FALSE;
+        hot.kind = HIT_NONE;
+        hot.index = -1;
+        InvalidateRect( hwnd, NULL, FALSE );
+        return 0;
+
+    case WM_LBUTTONUP:
+    {
+        int x = (short)LOWORD( lp ), y = (short)HIWORD( lp );
+
+        if (sb_dragging)
+        {
+            sb_dragging = FALSE;
+            ReleaseCapture();
+            InvalidateRect( hwnd, NULL, FALSE );
+            return 0;
+        }
+        if (drag_tile >= 0)
+        {
+            int from = drag_tile, to = drop_tile;
+            BOOL moved = tile_dragging;
+
+            drag_tile = drop_tile = -1;
+            tile_dragging = FALSE;
+            ReleaseCapture();
+            if (moved)
+            {
+                if (to >= 0 && to != from)
+                {
+                    tb_tile_move_to( from, to );
+                    free_tile_icons();
+                    relayout();
+                }
+                else InvalidateRect( hwnd, NULL, FALSE );
+            }
+            else
+            {
+                struct hit h = hit_test( x, y );
+
+                if (h.kind == HIT_TILE && h.index == from) activate( &h );
+            }
+            return 0;
+        }
+        {
+            struct hit h = hit_test( x, y );
+
+            activate( &h );
+        }
+        return 0;
+    }
+
+    case WM_CAPTURECHANGED:
+        sb_dragging = FALSE;
+        if (tile_dragging) InvalidateRect( hwnd, NULL, FALSE );
+        tile_dragging = FALSE;
+        drag_tile = drop_tile = -1;
+        return 0;
+
+    case WM_RBUTTONUP:
+    {
+        int x = (short)LOWORD( lp ), y = (short)HIWORD( lp );
+        POINT screen = { x, y };
+        struct hit h = hit_test( x, y );
+
+        ClientToScreen( hwnd, &screen );
+        if (h.kind == HIT_APP) show_row_menu( h.index, screen );
+        else if (h.kind == HIT_TILE) show_tile_menu( h.index, screen );
+        return 0;
+    }
+
+    case WM_MOUSEWHEEL:
+    {
+        POINT pt = { (short)LOWORD( lp ), (short)HIWORD( lp ) };
+        int step = S( 60 ) * GET_WHEEL_DELTA_WPARAM( wp ) / WHEEL_DELTA;
+
+        ScreenToClient( hwnd, &pt );
+        if (show_tbody && pt_in( &r_thdr, pt.x, pt.y ) | pt_in( &r_tbody, pt.x, pt.y )) tiles_scroll -= step;
+        else if (show_links && (pt_in( &r_khdr, pt.x, pt.y ) || pt_in( &r_kbody, pt.x, pt.y ))) links_scroll -= step;
+        else list_scroll -= step;
+        layout_cells();
+        update_hover( pt.x, pt.y );
+        InvalidateRect( hwnd, NULL, FALSE );
+        return 0;
+    }
+
+    case WM_KEYDOWN:
+        switch (wp)
+        {
+        case VK_ESCAPE: close_panel(); return 0;
+        case VK_DOWN:   move_selection( +1 ); return 0;
+        case VK_UP:     move_selection( -1 ); return 0;
+        case VK_RETURN: commit_selection(); return 0;
+        }
+        break;
+
+    case WM_ACTIVATE:
+        if (LOWORD( wp ) == WA_INACTIVE && !menu_open && GetTickCount() - show_tick > SHOW_GRACE_MS)
+            close_panel();
+        return 0;
+
+    case WM_TIMER:
+        if (wp == TIMER_WATCH) watch_panel();
+        return 0;
+
+    case WM_MOUSEACTIVATE:
+        return MA_ACTIVATE;
+
+    case WM_CLOSE:
+        close_panel();
+        return 0;
+    }
+    return DefWindowProcW( hwnd, msg, wp, lp );
+}
+
+static BOOL ensure_panel(void)
+{
+    static BOOL registered;
+    HINSTANCE inst = GetModuleHandleW( NULL );
+
+    if (panel) return TRUE;
+
+    if (!registered)
+    {
+        WNDCLASSEXW wc;
+
+        memset( &wc, 0, sizeof(wc) );
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = panel_proc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW( NULL, (LPCWSTR)IDC_ARROW );
+        wc.lpszClassName = L"WineStartPanel";
+        if (!RegisterClassExW( &wc )) return FALSE;
+        registered = TRUE;
+    }
+
+    layout_panel();
+    panel = CreateWindowExW( WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"WineStartPanel", NULL,
+                             WS_POPUP | WS_CLIPCHILDREN, 0, 0, panel_w, panel_h, NULL, NULL, inst, NULL );
+    return panel != NULL;
+}
+
+BOOL show_start_panel( HWND owner )
+{
+    if (tb_cfg.classic_start) return FALSE;
+    if (!ensure_panel()) return FALSE;
+
+    if (!n_entries || GetTickCount() - last_scan > 60000) scan_start_menu();
+
+    filter[0] = 0;
+    if (edit) SetWindowTextW( edit, L"" );
+    bar_expanded = FALSE;
+    list_scroll = tiles_scroll = links_scroll = 0;
+    hot.kind = HIT_NONE;
+    hot.index = -1;
+    apply_filter();
+    layout_panel();
+    position_panel();
+
+    show_tick = GetTickCount();
+    ShowWindow( panel, SW_SHOW );
+    SetForegroundWindow( panel );
+    if (edit && show_search) SetFocus( edit );
+    SetTimer( panel, TIMER_WATCH, WATCH_MS, NULL );
+    InvalidateRect( panel, NULL, FALSE );
+    return TRUE;
+}
+
+/* called by tb_settings_apply(): layout, colours, tiles, picture may have changed */
+void startpanel_settings_changed(void)
+{
+    if (!panel) return;
+    create_fonts_and_brush();
+    if (edit) SendMessageW( edit, WM_SETFONT, (WPARAM)font_ui, TRUE );
+    free_tile_icons();
+    relayout();
+}

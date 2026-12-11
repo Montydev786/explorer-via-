@@ -1,0 +1,27 @@
+1 ICON "app.ico"
+
+1 VERSIONINFO
+FILEVERSION 3,1,0,0
+PRODUCTVERSION 3,1,0,0
+FILEOS 0x4
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Monty"
+      VALUE "FileDescription", "Files - a file manager application for Wine & Winlator"
+      VALUE "FileVersion", "3.1.0.0"
+      VALUE "InternalName", "WinShellFM"
+      VALUE "LegalCopyright", "Made and developed by Monty - github.com/monty786-dev/Winlator-Files-Application"
+      VALUE "OriginalFilename", "WinShellFM.exe"
+      VALUE "ProductName", "Files (Winlator/Wine)"
+      VALUE "ProductVersion", "3.1.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 0x04B0
+  END
+END
