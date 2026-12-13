@@ -36,6 +36,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
 #include <wine/debug.h>
 #include <wine/list.h>
@@ -426,7 +427,8 @@ static HICON exe_icon( const WCHAR *exe, BOOL big )
     for (i = 0; i < exe_icon_count; i++)
         if (exe_icons[i].big == big && !lstrcmpiW( exe_icons[i].exe, exe )) return exe_icons[i].icon;
 
-    if (ui_shortcut_for_exe( exe, lnk, ARRAY_SIZE(lnk) )) icon = ui_file_icon( lnk, big );
+    if (ui_icon_override_get( exe, lnk, ARRAY_SIZE(lnk) )) icon = ui_file_icon( exe, big );   /* user picked an icon */
+    else if (ui_shortcut_for_exe( exe, lnk, ARRAY_SIZE(lnk) )) icon = ui_file_icon( lnk, big );
     else icon = ui_file_icon( exe, big );
 
     if (exe_icon_count < (int)ARRAY_SIZE(exe_icons)) slot = exe_icon_count++;
@@ -1080,12 +1082,47 @@ static void update_autohide_timer(void)
     else KillTimer( tray_wnd, TIMER_POLL );
 }
 
+/* Auto-hide + reveal bar: a window's own maximize button should give a real full screen,
+ * i.e. cover the area the taskbar would otherwise reserve. */
+static BOOL CALLBACK fullscreen_enum( HWND hwnd, LPARAM lp )
+{
+    RECT wr, mr;
+    MONITORINFO mi;
+    DWORD pid;
+    HMONITOR mon;
+
+    if (!IsWindowVisible( hwnd ) || IsIconic( hwnd ) || !IsZoomed( hwnd )) return TRUE;
+    if (GetWindow( hwnd, GW_OWNER ) || (GetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW)) return TRUE;
+    if (!(GetWindowLongW( hwnd, GWL_STYLE ) & WS_CAPTION)) return TRUE;
+    GetWindowThreadProcessId( hwnd, &pid );
+    if (pid == GetCurrentProcessId()) return TRUE;
+
+    mon = MonitorFromWindow( hwnd, MONITOR_DEFAULTTONEAREST );
+    memset( &mi, 0, sizeof(mi) );
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW( mon, &mi )) return TRUE;
+    mr = mi.rcMonitor;
+    GetWindowRect( hwnd, &wr );
+    if (wr.left == mr.left && wr.top == mr.top && wr.right == mr.right && wr.bottom == mr.bottom) return TRUE;
+
+    /* the frame is part of the window rect: push it just past the screen so only the client shows */
+    SetWindowPos( hwnd, HWND_TOP, mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top,
+                  SWP_NOACTIVATE | SWP_FRAMECHANGED );
+    return TRUE;
+}
+
+static void fullscreen_maximized_windows(void)
+{
+    if (tb_cfg.autohide && tb_cfg.reveal_enabled) EnumWindows( fullscreen_enum, 0 );
+}
+
 static void poll_autohide(void)
 {
     POINT pt;
     DWORD now = GetTickCount();
 
     if (!tb_cfg.autohide) return;
+    fullscreen_maximized_windows();
     GetCursorPos( &pt );
 
     if (hidden)
@@ -1503,6 +1540,18 @@ static void show_start_menu_context( POINT cursor )
     DestroyMenu( menu );
 }
 
+/* an icon override changed: forget every cached taskbar icon so it is loaded again */
+static void drop_cached_icons(void)
+{
+    int i;
+
+    for (i = 0; i < exe_icon_count; i++)
+        if (exe_icons[i].icon) DestroyIcon( exe_icons[i].icon );
+    exe_icon_count = exe_icon_next = 0;
+    memset( exe_icons, 0, sizeof(exe_icons) );
+    for (i = 0; i < TB_MAX_PINS; i++) pin_states[i].path[0] = 0;   /* reload_pins() sees a change */
+}
+
 static void relayout_after_pin_change(void)
 {
     reload_pins();
@@ -1522,6 +1571,8 @@ static void show_app_menu( struct app_item *app, POINT cursor )
     AppendMenuW( menu, MF_STRING | (zoomed ? MF_GRAYED : 0), ID_APP_MAXIMIZE, L"Maximize" );
     AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
     AppendMenuW( menu, MF_STRING, ID_APP_PIN, L"Pin to taskbar" );
+    AppendMenuW( menu, MF_STRING, ID_SHARED_ICON, L"Change icon..." );
+    AppendMenuW( menu, MF_STRING, ID_SHARED_ICON_RESET, L"Use the original icon" );
     AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
     AppendMenuW( menu, MF_STRING, ID_APP_CLOSE, L"Close window" );
 
@@ -1535,6 +1586,18 @@ static void show_app_menu( struct app_item *app, POINT cursor )
     case ID_APP_MINIMIZE: SendNotifyMessageW( hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0 ); break;
     case ID_APP_MAXIMIZE: SendNotifyMessageW( hwnd, WM_SYSCOMMAND, SC_MAXIMIZE, 0 ); break;
     case ID_APP_CLOSE:    SendNotifyMessageW( hwnd, WM_SYSCOMMAND, SC_CLOSE, 0 ); break;
+    case ID_SHARED_ICON:
+    case ID_SHARED_ICON_RESET:
+    {
+        WCHAR path[MAX_PATH];
+
+        if (!ui_window_exe_path( hwnd, path, ARRAY_SIZE(path) )) break;
+        if (cmd == ID_SHARED_ICON) { if (!ui_choose_icon( tray_wnd, path )) break; }
+        else ui_icon_override_set( path, NULL );
+        drop_cached_icons();
+        relayout_after_pin_change();
+        break;
+    }
     case ID_APP_PIN:
     {
         WCHAR path[MAX_PATH];
@@ -1553,10 +1616,31 @@ static void show_pin_menu( int index, POINT cursor )
 
     AppendMenuW( menu, MF_STRING, ID_PIN_OPEN, L"Open" );
     AppendMenuW( menu, MF_STRING, ID_PIN_UNPIN, L"Unpin from taskbar" );
+    AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+    AppendMenuW( menu, MF_STRING, ID_SHARED_ICON, L"Change icon..." );
+    AppendMenuW( menu, MF_STRING, ID_SHARED_ICON_RESET, L"Use the original icon" );
+    AppendMenuW( menu, MF_STRING, ID_SHARED_ADD_APP, L"Add a custom app to the taskbar..." );
     cmd = track_menu( menu, cursor );
     DestroyMenu( menu );
 
-    if (cmd == ID_PIN_OPEN) launch_pin( index );
+    if (cmd == ID_SHARED_ICON || cmd == ID_SHARED_ICON_RESET)
+    {
+        WCHAR path[MAX_PATH];
+
+        lstrcpynW( path, tb_cfg.pins[index], MAX_PATH );
+        if (cmd == ID_SHARED_ICON) { if (!ui_choose_icon( tray_wnd, path )) return; }
+        else ui_icon_override_set( path, NULL );
+        drop_cached_icons();
+        relayout_after_pin_change();
+    }
+    else if (cmd == ID_SHARED_ADD_APP)
+    {
+        WCHAR lnk[MAX_PATH];
+
+        if (ui_fake_app_create( tray_wnd, CSIDL_PROGRAMS, lnk, ARRAY_SIZE(lnk) ) && tb_pin_add( lnk ))
+            relayout_after_pin_change();
+    }
+    else if (cmd == ID_PIN_OPEN) launch_pin( index );
     else if (cmd == ID_PIN_UNPIN)
     {
         tb_pin_remove( index );

@@ -26,6 +26,7 @@
  */
 
 #include <windows.h>
+#include <commctrl.h>
 #include <stdarg.h>
 #include <wchar.h>
 #include <string.h>
@@ -58,6 +59,8 @@ static HWND  g_wnd, g_log;
 static WCHAR g_logfile[MAX_PATH];
 static BOOL  g_silent;
 static BOOL  g_wow64_prefix;
+static BOOL  g_install_fm = TRUE;      /* also install the Files (WinShellFM) app */
+static void  pump_messages(void);
 
 /* ------------------------------------------------------------------ */
 /* logging                                                              */
@@ -83,6 +86,7 @@ static void say( const WCHAR *fmt, ... )
 
         SendMessageW( g_log, EM_SETSEL, len, len );
         SendMessageW( g_log, EM_REPLACESEL, FALSE, (LPARAM)full );
+        pump_messages();
     }
     if (g_logfile[0])
     {
@@ -407,6 +411,11 @@ static int install_filemanager(void)
     BOOL ok64 = check_pe( f64, s64, IMAGE_FILE_MACHINE_AMD64 );
     int i, failed = 0;
 
+    if (!g_install_fm)
+    {
+        say( L"[skip] the Files (winshellfm.exe) app was not selected." );
+        return 0;
+    }
     if (!ok32 && !ok64)
     {
         say( L"[skip] this setup does not contain Files (winshellfm.exe): explorer keeps its built-in file manager window." );
@@ -476,6 +485,7 @@ static int do_install(void)
     int i, failed = 0;
 
     say( L"=== Install custom explorer ===" );
+    say( L"The native File Explorer (ribbon window) is part of explorer.exe." );
     if (!environment_ok()) return 1;
 
     if (!check_pe( exe32, size32, IMAGE_FILE_MACHINE_I386 ) ||
@@ -527,21 +537,68 @@ static int do_reset(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* window                                                               */
+/* setup wizard window (looks like a Windows installer)                 */
 /* ------------------------------------------------------------------ */
 
-static void set_fonts( HWND parent )
-{
-    HWND child;
-    HFONT font = (HFONT)GetStockObject( DEFAULT_GUI_FONT );
+#define ID_BACK     301
+#define ID_NEXT     302
+#define ID_CANCEL   303
+#define ID_TASK1    311
+#define ID_TASK2    312
+#define ID_TASK3    313
+#define ID_OPT_FM   314
+#define ID_ACCEPT   315
+#define ID_PROGRESS 316
+#define WM_RUN_TASK (WM_APP + 1)
 
-    for (child = GetWindow( parent, GW_CHILD ); child; child = GetWindow( child, GW_HWNDNEXT ))
-        SendMessageW( child, WM_SETFONT, (WPARAM)font, TRUE );
+#define WIN_W        620
+#define WIN_H        460
+#define BTN_BAR_H    52
+#define BANNER_W     176
+#define HEADER_H     64
+
+enum { PG_WELCOME, PG_INFO, PG_TASK, PG_READY, PG_INSTALL, PG_FINISH, PG_COUNT };
+enum { TASK_INSTALL, TASK_RESTORE, TASK_RESET };
+
+#define MAX_PCTL 8
+static HWND g_pctl[PG_COUNT][MAX_PCTL];
+static int  g_pn[PG_COUNT];
+static HWND g_bBack, g_bNext, g_bCancel, g_progress, g_status;
+static HWND g_info_text, g_ready_text, g_finish_title, g_finish_text, g_accept, g_opt_fm, g_welcome_info;
+static HFONT g_font, g_font_bold, g_font_title, g_font_big;
+static HBRUSH g_white;
+static int  g_page, g_task = TASK_INSTALL, g_result = 0, g_running;
+static int  g_prog;
+
+static void pump_messages(void)
+{
+    MSG m;
+
+    if (!g_wnd) return;
+    if (g_progress && g_running)
+    {
+        g_prog = g_prog < 92 ? g_prog + 4 : g_prog;
+        SendMessageW( g_progress, PBM_SETPOS, g_prog, 0 );
+    }
+    while (PeekMessageW( &m, NULL, 0, 0, PM_REMOVE ))
+    {
+        TranslateMessage( &m );
+        DispatchMessageW( &m );
+    }
 }
 
-static void show_summary(void)
+static HWND add_ctl( int page, const WCHAR *cls, const WCHAR *text, DWORD style, int x, int y, int w, int h, int id )
 {
-    WCHAR ver[64], text[400];
+    HWND c = CreateWindowExW( 0, cls, text, WS_CHILD | style, x, y, w, h, g_wnd, (HMENU)(INT_PTR)id, NULL, NULL );
+
+    SendMessageW( c, WM_SETFONT, (WPARAM)g_font, TRUE );
+    if (page >= 0 && g_pn[page] < MAX_PCTL) g_pctl[page][g_pn[page]++] = c;
+    return c;
+}
+
+static void detect_text( WCHAR *out )
+{
+    WCHAR ver[64];
     DWORD s32 = 0, s64 = 0, f32 = 0, f64 = 0;
 
     get_resource( IDR_EXPLORER32, &s32 );
@@ -549,42 +606,270 @@ static void show_summary(void)
     get_resource( IDR_FM32, &f32 );
     get_resource( IDR_FM64, &f64 );
     if (running_on_wine( ver, ARRAYSIZE(ver) ))
-        wsprintfW( text, L"Wine %s detected.  Explorer: 32-bit %lu KB, 64-bit %lu KB.  Files: 32-bit %lu KB, 64-bit %lu KB.\r\n"
-                         L"Originals are saved as explorer.exe.orig and can be restored at any time.",
+        wsprintfW( out, L"Wine %s was detected.\r\nExplorer: 32-bit %lu KB, 64-bit %lu KB.   Files app: 32-bit %lu KB, 64-bit %lu KB.",
                    ver, s32 / 1024, s64 / 1024, f32 / 1024, f64 / 1024 );
     else
-        lstrcpyW( text, L"Wine was NOT detected - setup will refuse to change anything." );
-    SetDlgItemTextW( g_wnd, ID_INFO, text );
+        lstrcpyW( out, L"Wine was NOT detected. Setup will refuse to change anything outside Wine." );
 }
 
-static void run_action( int id )
+static void set_buttons( void )
 {
-    if (id == ID_INSTALL)
-    {
-        collect_targets();
-        {
-            WCHAR msg[300];
+    const WCHAR *next = L"Next >";
 
-            wsprintfW( msg, L"This replaces explorer.exe in %d place(s).\n"
-                            L"Each original is backed up as explorer.exe.orig first.\n\nContinue?", g_ntargets );
-            if (MessageBoxW( g_wnd, msg, L"Install custom explorer", MB_YESNO | MB_ICONQUESTION ) != IDYES) return;
-        }
-        if (do_install() == 0)
-            MessageBoxW( g_wnd, L"Installed. Restart the Winlator container to load the new explorer.",
-                         L"Install custom explorer", MB_OK | MB_ICONINFORMATION );
-    }
-    else if (id == ID_RESTORE)
+    if (g_page == PG_READY) next = g_task == TASK_INSTALL ? L"Install" : (g_task == TASK_RESTORE ? L"Restore" : L"Reset");
+    if (g_page == PG_FINISH) next = L"Finish";
+    SetWindowTextW( g_bNext, next );
+    EnableWindow( g_bBack, g_page > PG_WELCOME && g_page < PG_INSTALL );
+    EnableWindow( g_bNext, !g_running && !(g_page == PG_INFO && SendMessageW( g_accept, BM_GETCHECK, 0, 0 ) != BST_CHECKED) );
+    EnableWindow( g_bCancel, !g_running && g_page != PG_FINISH );
+    ShowWindow( g_bCancel, g_page == PG_FINISH ? SW_HIDE : SW_SHOW );
+    ShowWindow( g_bBack, g_page == PG_FINISH ? SW_HIDE : SW_SHOW );
+}
+
+static void prepare_ready_page( void )
+{
+    WCHAR t[700];
+
+    collect_targets();
+    if (g_task == TASK_INSTALL)
+        wsprintfW( t, L"Setup is ready to install the custom explorer.\r\n\r\n"
+                      L"   \x2022  explorer.exe will be replaced in %d place(s) (%d-bit prefix).\r\n"
+                      L"   \x2022  Every original is saved once as explorer.exe.orig.\r\n"
+                      L"   \x2022  The Files app (winshellfm.exe) will %s be installed.\r\n\r\n"
+                      L"Click Install to continue, or Back to change your choices.",
+                   g_ntargets, g_wow64_prefix ? 64 : 32, g_install_fm ? L"also" : L"not" );
+    else if (g_task == TASK_RESTORE)
+        wsprintfW( t, L"Setup will put the original explorer.exe back in %d place(s) and remove the Files app.\r\n\r\n"
+                      L"Click Restore to continue, or Back to change your choices.", g_ntargets );
+    else
+        lstrcpyW( t, L"Setup will delete the saved taskbar, Start panel, pins and tiles settings.\r\n"
+                     L"Defaults are used at the next start.\r\n\r\nClick Reset to continue, or Back to change your choices." );
+    SetWindowTextW( g_ready_text, t );
+}
+
+static void show_page( int page )
+{
+    int p, i;
+
+    g_page = page;
+    for (p = 0; p < PG_COUNT; p++)
+        for (i = 0; i < g_pn[p]; i++) ShowWindow( g_pctl[p][i], p == page ? SW_SHOW : SW_HIDE );
+    if (page == PG_READY) prepare_ready_page();
+    if (page == PG_INSTALL) { g_prog = 0; SendMessageW( g_progress, PBM_SETPOS, 0, 0 ); }
+    set_buttons();
+    InvalidateRect( g_wnd, NULL, TRUE );
+    UpdateWindow( g_wnd );
+}
+
+static void run_task(void)
+{
+    g_running = 1;
+    set_buttons();
+    SetWindowTextW( g_status, g_task == TASK_INSTALL ? L"Installing the custom explorer..." :
+                    (g_task == TASK_RESTORE ? L"Restoring the original explorer..." : L"Resetting settings...") );
+    SetWindowTextW( g_log, L"" );
+    if (g_task == TASK_INSTALL) g_result = do_install();
+    else if (g_task == TASK_RESTORE) g_result = do_restore();
+    else g_result = do_reset();
+    g_running = 0;
+    SendMessageW( g_progress, PBM_SETPOS, 100, 0 );
+
+    if (g_result == 0)
     {
-        if (MessageBoxW( g_wnd, L"Put the original explorer.exe files back?", L"Restore",
-                         MB_YESNO | MB_ICONQUESTION ) != IDYES) return;
-        do_restore();
+        SetWindowTextW( g_finish_title, g_task == TASK_INSTALL ? L"Setup has finished installing the custom explorer" :
+                        (g_task == TASK_RESTORE ? L"The original explorer has been restored" : L"Settings were reset") );
+        SetWindowTextW( g_finish_text,
+                        g_task == TASK_RESET ? L"The saved settings were removed. Defaults are used at the next start."
+                                             : L"Restart the Winlator container (or Wine) now to load the new files.\r\n\r\n"
+                                               L"Click Finish to exit Setup." );
     }
-    else if (id == ID_RESET)
+    else
     {
-        if (MessageBoxW( g_wnd, L"Delete all saved taskbar / Start panel settings and pins?", L"Reset settings",
-                         MB_YESNO | MB_ICONQUESTION ) != IDYES) return;
-        do_reset();
+        SetWindowTextW( g_finish_title, L"Setup did not complete" );
+        SetWindowTextW( g_finish_text, L"One or more steps failed. Nothing is left half written: originals are kept as "
+                                       L"explorer.exe.orig.\r\n\r\nThe details are in setup_explorer.log next to this program.\r\n\r\n"
+                                       L"Click Finish to exit Setup." );
     }
+    show_page( PG_FINISH );
+}
+
+static void go_next( void )
+{
+    switch (g_page)
+    {
+    case PG_WELCOME: show_page( PG_INFO ); break;
+    case PG_INFO:    show_page( PG_TASK ); break;
+    case PG_TASK:
+        g_task = SendMessageW( g_pctl[PG_TASK][1], BM_GETCHECK, 0, 0 ) == BST_CHECKED ? TASK_RESTORE :
+                 SendMessageW( g_pctl[PG_TASK][2], BM_GETCHECK, 0, 0 ) == BST_CHECKED ? TASK_RESET : TASK_INSTALL;
+        g_install_fm = SendMessageW( g_opt_fm, BM_GETCHECK, 0, 0 ) == BST_CHECKED;
+        show_page( PG_READY );
+        break;
+    case PG_READY:
+        show_page( PG_INSTALL );
+        PostMessageW( g_wnd, WM_RUN_TASK, 0, 0 );
+        break;
+    case PG_FINISH: DestroyWindow( g_wnd ); break;
+    }
+}
+
+static void go_back( void )
+{
+    if (g_page == PG_INFO || g_page == PG_TASK || g_page == PG_READY) show_page( g_page - 1 );
+}
+
+static void ask_cancel( void )
+{
+    if (g_running) return;
+    if (g_page == PG_FINISH ||
+        MessageBoxW( g_wnd, L"Setup is not complete. If you exit now, nothing will be changed.\n\nExit Setup?",
+                     L"Exit Setup", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 ) == IDYES)
+        DestroyWindow( g_wnd );
+}
+
+static void draw_logo( HDC dc, int x, int y, int s, COLORREF c )
+{
+    HBRUSH b = CreateSolidBrush( c );
+    RECT r;
+    int g = s / 14, q = (s - g) / 2;
+
+    SetRect( &r, x, y, x + q, y + q ); FillRect( dc, &r, b );
+    SetRect( &r, x + q + g, y, x + s, y + q ); FillRect( dc, &r, b );
+    SetRect( &r, x, y + q + g, x + q, y + s ); FillRect( dc, &r, b );
+    SetRect( &r, x + q + g, y + q + g, x + s, y + s ); FillRect( dc, &r, b );
+    DeleteObject( b );
+}
+
+static void paint_wizard( HWND hwnd )
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint( hwnd, &ps );
+    RECT cr, r;
+    int top_h = WIN_H - BTN_BAR_H;
+    HGDIOBJ old;
+
+    GetClientRect( hwnd, &cr );
+    SetRect( &r, 0, 0, cr.right, top_h );
+    FillRect( dc, &r, g_white );
+
+    /* button bar: face colour with an etched line on top */
+    SetRect( &r, 0, top_h, cr.right, cr.bottom );
+    FillRect( dc, &r, GetSysColorBrush( COLOR_BTNFACE ) );
+    SetRect( &r, 0, top_h, cr.right, top_h + 1 );
+    FillRect( dc, &r, GetSysColorBrush( COLOR_BTNSHADOW ) );
+    SetRect( &r, 0, top_h + 1, cr.right, top_h + 2 );
+    FillRect( dc, &r, GetSysColorBrush( COLOR_BTNHIGHLIGHT ) );
+
+    SetBkMode( dc, TRANSPARENT );
+    if (g_page == PG_WELCOME || g_page == PG_FINISH)
+    {
+        TRIVERTEX v[2] = { { 0, 0, 0x0000, 0x2800, 0x5800, 0 }, { BANNER_W, top_h, 0x0000, 0x7800, 0xD700, 0 } };
+        GRADIENT_RECT gr = { 0, 1 };
+        RECT t;
+
+        GradientFill( dc, v, 2, &gr, 1, GRADIENT_FILL_RECT_V );
+        draw_logo( dc, 36, 40, 96, RGB(255,255,255) );
+        old = SelectObject( dc, g_font_big );
+        SetTextColor( dc, RGB(255,255,255) );
+        SetRect( &t, 14, 160, BANNER_W - 10, 260 );
+        DrawTextW( dc, L"Custom\nexplorer", -1, &t, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX );
+        SelectObject( dc, g_font );
+        SetTextColor( dc, RGB(205,225,245) );
+        SetRect( &t, 14, 262, BANNER_W - 10, 330 );
+        DrawTextW( dc, L"for Wine and Winlator\nFile Explorer, taskbar,\nStart panel, desktop", -1, &t, DT_LEFT | DT_NOPREFIX );
+        SelectObject( dc, old );
+    }
+    else
+    {
+        static const WCHAR *const titles[] = { L"", L"Before you continue", L"What do you want to do?", L"Ready to continue",
+                                                L"Please wait", L"" };
+        static const WCHAR *const subs[] = { L"", L"Read this short summary of what Setup changes.", L"Choose the task and the options.",
+                                              L"Setup has enough information to start.", L"Setup is working. This only takes a moment.", L"" };
+        RECT t;
+
+        SetRect( &r, 0, HEADER_H, cr.right, HEADER_H + 1 );
+        FillRect( dc, &r, GetSysColorBrush( COLOR_BTNSHADOW ) );
+        old = SelectObject( dc, g_font_bold );
+        SetTextColor( dc, RGB(0,0,0) );
+        SetRect( &t, 20, 12, cr.right - 90, 34 );
+        DrawTextW( dc, titles[g_page], -1, &t, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX );
+        SelectObject( dc, g_font );
+        SetRect( &t, 38, 34, cr.right - 90, 58 );
+        DrawTextW( dc, subs[g_page], -1, &t, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX );
+        SelectObject( dc, old );
+        draw_logo( dc, cr.right - 56, 12, 38, RGB(0,120,215) );
+    }
+    EndPaint( hwnd, &ps );
+}
+
+static const WCHAR info_text[] =
+    L"What this setup does:\r\n\r\n"
+    L"  \x2022  Replaces Wine's explorer.exe with the custom build: a Windows 10 style taskbar, Start panel, "
+    L"desktop and a native File Explorer window (ribbon, navigation pane, details pane).\r\n"
+    L"  \x2022  Keeps the original of every file once as explorer.exe.orig, so Restore can bring it back.\r\n"
+    L"  \x2022  Optionally installs the Files app (winshellfm.exe) as a second file manager.\r\n"
+    L"  \x2022  Only runs inside Wine. It refuses to touch a real Windows installation.\r\n\r\n"
+    L"Close programs that use the desktop first. Restart the container afterwards so the new explorer is loaded.";
+
+static void build_wizard( HWND hwnd )
+{
+    int cw = WIN_W, y0 = HEADER_H + 14, cx = BANNER_W + 22;
+    WCHAR det[400];
+
+    g_wnd = hwnd;
+    g_white = CreateSolidBrush( RGB(255,255,255) );
+    g_font = CreateFontW( -12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI" );
+    g_font_bold = CreateFontW( -13, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI" );
+    g_font_title = CreateFontW( -20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI" );
+    g_font_big = CreateFontW( -26, 0, 0, 0, FW_LIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI" );
+
+    /* welcome */
+    { HWND h = add_ctl( PG_WELCOME, L"STATIC", L"Welcome to the Custom Explorer Setup Wizard", SS_LEFT, cx, 40, cw - cx - 20, 60, 0 );
+      SendMessageW( h, WM_SETFONT, (WPARAM)g_font_title, TRUE ); }
+    add_ctl( PG_WELCOME, L"STATIC",
+             L"This wizard installs the custom explorer for Wine and Winlator: Windows 10 style taskbar, Start panel and desktop, "
+             L"and a native File Explorer with ribbon, navigation pane and details pane.\r\n\r\n"
+             L"It is recommended that you close other programs before you continue.\r\n\r\nClick Next to continue.",
+             SS_LEFT, cx, 112, cw - cx - 24, 150, 0 );
+    detect_text( det );
+    g_welcome_info = add_ctl( PG_WELCOME, L"STATIC", det, SS_LEFT, cx, 290, cw - cx - 24, 50, 0 );
+
+    /* information */
+    g_info_text = add_ctl( PG_INFO, L"EDIT", info_text, WS_VSCROLL | WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+                           24, y0, cw - 48, 224, 0 );
+    g_accept = add_ctl( PG_INFO, L"BUTTON", L"I have read this and want to continue", BS_AUTOCHECKBOX | WS_TABSTOP, 24, y0 + 238, cw - 48, 22, ID_ACCEPT );
+
+    /* task */
+    add_ctl( PG_TASK, L"BUTTON", L"Install or update the custom explorer (recommended)", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 30, y0 + 6, cw - 60, 22, ID_TASK1 );
+    add_ctl( PG_TASK, L"BUTTON", L"Restore the original explorer.exe", BS_AUTORADIOBUTTON, 30, y0 + 40, cw - 60, 22, ID_TASK2 );
+    add_ctl( PG_TASK, L"BUTTON", L"Reset the saved taskbar / Start panel settings only", BS_AUTORADIOBUTTON, 30, y0 + 74, cw - 60, 22, ID_TASK3 );
+    g_opt_fm = add_ctl( PG_TASK, L"BUTTON", L"Also install the Files app (winshellfm.exe) as an alternative file manager",
+                        BS_AUTOCHECKBOX | WS_TABSTOP, 30, y0 + 130, cw - 60, 22, ID_OPT_FM );
+    add_ctl( PG_TASK, L"STATIC", L"The native File Explorer is always part of the custom explorer. The Files app can be chosen "
+                                 L"later in Settings > Start.", SS_LEFT, 52, y0 + 156, cw - 84, 40, 0 );
+    SendMessageW( g_pctl[PG_TASK][0], BM_SETCHECK, BST_CHECKED, 0 );
+    SendMessageW( g_opt_fm, BM_SETCHECK, BST_CHECKED, 0 );
+
+    /* ready */
+    g_ready_text = add_ctl( PG_READY, L"STATIC", L"", SS_LEFT, 30, y0 + 6, cw - 60, 250, 0 );
+
+    /* installing */
+    g_status = add_ctl( PG_INSTALL, L"STATIC", L"", SS_LEFT, 24, y0, cw - 48, 20, 0 );
+    g_progress = add_ctl( PG_INSTALL, PROGRESS_CLASSW, L"", PBS_SMOOTH, 24, y0 + 26, cw - 48, 18, ID_PROGRESS );
+    SendMessageW( g_progress, PBM_SETRANGE, 0, MAKELPARAM( 0, 100 ) );
+    g_log = add_ctl( PG_INSTALL, L"EDIT", L"", WS_VSCROLL | WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+                     24, y0 + 56, cw - 48, 200, 0 );
+
+    /* finish */
+    g_finish_title = add_ctl( PG_FINISH, L"STATIC", L"", SS_LEFT, cx, 40, cw - cx - 20, 70, 0 );
+    SendMessageW( g_finish_title, WM_SETFONT, (WPARAM)g_font_title, TRUE );
+    g_finish_text = add_ctl( PG_FINISH, L"STATIC", L"", SS_LEFT, cx, 124, cw - cx - 24, 200, 0 );
+
+    /* buttons */
+    g_bBack = add_ctl( -1, L"BUTTON", L"< Back", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, cw - 3 * 92 - 30, WIN_H - 38, 86, 26, ID_BACK );
+    g_bNext = add_ctl( -1, L"BUTTON", L"Next >", BS_DEFPUSHBUTTON | WS_TABSTOP | WS_VISIBLE, cw - 2 * 92 - 22, WIN_H - 38, 86, 26, ID_NEXT );
+    g_bCancel = add_ctl( -1, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, cw - 92 - 14, WIN_H - 38, 86, 26, ID_CANCEL );
+    show_page( PG_WELCOME );
 }
 
 static LRESULT CALLBACK setup_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
@@ -592,32 +877,34 @@ static LRESULT CALLBACK setup_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
     switch (msg)
     {
     case WM_CREATE:
-        g_wnd = hwnd;
-        CreateWindowExW( 0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 12, 10, 516, 44, hwnd,
-                         (HMENU)ID_INFO, NULL, NULL );
-        CreateWindowExW( 0, L"BUTTON", L"Install custom explorer", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                         12, 62, 160, 32, hwnd, (HMENU)ID_INSTALL, NULL, NULL );
-        CreateWindowExW( 0, L"BUTTON", L"Restore original", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                         180, 62, 120, 32, hwnd, (HMENU)ID_RESTORE, NULL, NULL );
-        CreateWindowExW( 0, L"BUTTON", L"Reset settings", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                         308, 62, 110, 32, hwnd, (HMENU)ID_RESET, NULL, NULL );
-        CreateWindowExW( 0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                         426, 62, 102, 32, hwnd, (HMENU)ID_CLOSE, NULL, NULL );
-        g_log = CreateWindowExW( WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                                 12, 104, 516, 270, hwnd, (HMENU)ID_LOG, NULL, NULL );
-        set_fonts( hwnd );
-        show_summary();
+        build_wizard( hwnd );
         return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: paint_wizard( hwnd ); return 0;
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+        SetBkMode( (HDC)wp, TRANSPARENT );
+        SetBkColor( (HDC)wp, RGB(255,255,255) );
+        return (LRESULT)g_white;
+    case WM_CTLCOLOREDIT:
+        SetBkColor( (HDC)wp, RGB(255,255,255) );
+        return (LRESULT)g_white;
     case WM_COMMAND:
         switch (LOWORD( wp ))
         {
-        case ID_INSTALL: case ID_RESTORE: case ID_RESET: run_action( LOWORD( wp ) ); break;
-        case ID_CLOSE: DestroyWindow( hwnd ); break;
+        case ID_NEXT: go_next(); break;
+        case ID_BACK: go_back(); break;
+        case ID_CANCEL: ask_cancel(); break;
+        case ID_ACCEPT: set_buttons(); break;
+        case IDCANCEL: ask_cancel(); break;
         }
         return 0;
+    case WM_RUN_TASK:
+        run_task();
+        return 0;
     case WM_CLOSE:
-        DestroyWindow( hwnd );
+        if (g_running) return 0;
+        ask_cancel();
         return 0;
     case WM_DESTROY:
         PostQuitMessage( 0 );
@@ -641,13 +928,16 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show )
     HWND wnd;
     MSG msg;
     WCHAR low[256];
-    RECT rc = { 0, 0, 540, 386 };
+    RECT rc = { 0, 0, WIN_W, WIN_H };
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES };
 
     disable_fs_redirection();
     init_logfile();
 
     lstrcpynW( low, cmdline ? cmdline : L"", ARRAYSIZE(low) );
     CharLowerBuffW( low, lstrlenW( low ) );
+    if (wcsstr( low, L"/nofm" )) g_install_fm = FALSE;
     if (wcsstr( low, L"/install" ) || wcsstr( low, L"/restore" ) || wcsstr( low, L"/reset" ))
     {
         g_silent = TRUE;
@@ -656,6 +946,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show )
         return do_reset();
     }
 
+    InitCommonControlsEx( &icc );
     memset( &wc, 0, sizeof(wc) );
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = setup_proc;
@@ -665,11 +956,11 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show )
     wc.lpszClassName = L"WineExplorerSetup";
     if (!RegisterClassExW( &wc )) return 1;
 
-    AdjustWindowRect( &rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE );
-    wnd = CreateWindowExW( 0, wc.lpszClassName, L"Custom explorer.exe setup",
-                           WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                           CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
-                           NULL, NULL, inst, NULL );
+    AdjustWindowRect( &rc, style, FALSE );
+    wnd = CreateWindowExW( WS_EX_DLGMODALFRAME, wc.lpszClassName, L"Custom Explorer Setup", style,
+                           (GetSystemMetrics( SM_CXSCREEN ) - (rc.right - rc.left)) / 2 > 0 ? (GetSystemMetrics( SM_CXSCREEN ) - (rc.right - rc.left)) / 2 : CW_USEDEFAULT,
+                           (GetSystemMetrics( SM_CYSCREEN ) - (rc.bottom - rc.top)) / 2 > 0 ? (GetSystemMetrics( SM_CYSCREEN ) - (rc.bottom - rc.top)) / 2 : CW_USEDEFAULT,
+                           rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, inst, NULL );
     if (!wnd) return 1;
     ShowWindow( wnd, show ? show : SW_SHOWNORMAL );
     UpdateWindow( wnd );

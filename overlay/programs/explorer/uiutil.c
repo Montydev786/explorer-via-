@@ -498,7 +498,7 @@ static HICON shell_icon( const WCHAR *path, DWORD attr, BOOL large )
 
 /* returns an icon the caller must DestroyIcon(); never NULL.
  * Programs and shortcuts without any icon get a coloured letter tile. */
-HICON ui_file_icon( const WCHAR *path, BOOL large )
+static HICON file_icon_real( const WCHAR *path, BOOL large )
 {
     WCHAR full[MAX_PATH], name[96];
     const WCHAR *ext;
@@ -921,11 +921,23 @@ done:
 BOOL ui_load_image_argb( const WCHAR *file, int size, DWORD *out )
 {
     const WCHAR *ext;
+    HICON src_icon;
 
     if (!file || !file[0] || size < 4 || size > UI_ARGB_SIZE_MAX) return FALSE;
     if (GetFileAttributesW( file ) == INVALID_FILE_ATTRIBUTES) return FALSE;
 
     ext = find_ext( file );
+
+    /* programs and libraries: use their own icon as the picture */
+    if (!lstrcmpiW( ext, L".exe" ) || !lstrcmpiW( ext, L".dll" ) || !lstrcmpiW( ext, L".icl" ))
+    {
+        BOOL ok = FALSE;
+
+        src_icon = NULL;
+        ExtractIconExW( file, 0, &src_icon, NULL, 1 );
+        if (src_icon) { ok = hicon_to_argb( src_icon, size, out ); DestroyIcon( src_icon ); }
+        return ok;
+    }
 
     if (!lstrcmpiW( ext, L".ico" ))
     {
@@ -1037,7 +1049,7 @@ BOOL ui_browse_file( HWND owner, WCHAR *path, int len, const WCHAR *filter )
 /* vector glyphs used by the start panel's power bar                    */
 /* ------------------------------------------------------------------ */
 
-void ui_draw_glyph( HDC hdc, int kind, int cx, int cy, int size, COLORREF color )
+static void draw_glyph_builtin( HDC hdc, int kind, int cx, int cy, int size, COLORREF color )
 {
     static const int dir[8][2] = { {1000,0},{707,707},{0,1000},{-707,707},{-1000,0},{-707,-707},{0,-1000},{707,-707} };
     int pw = max( 1, size / 12 );
@@ -1611,5 +1623,221 @@ BOOL ui_pick_wallpaper( HWND owner )
     if (!ui_set_wallpaper( path, tb_cfg.wall_style )) return FALSE;
     lstrcpynW( tb_cfg.wallpaper, path, MAX_PATH );
     tb_settings_save();
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ */
+/* user icon overrides + fake apps                                      */
+/* ------------------------------------------------------------------ */
+
+#define OVR_KEY L"Software\\Wine\\Explorer\\IconOverrides"
+
+static int ovr_generation = 1;
+
+static void ovr_key_name( const WCHAR *key, WCHAR *out, int len )
+{
+    WCHAR full[MAX_PATH];
+
+    if (key[0] == '@') lstrcpynW( full, key, ARRAY_SIZE(full) );
+    else ui_expand_path( key, full, ARRAY_SIZE(full) );
+    lstrcpynW( out, full, len );
+    CharLowerW( out );
+}
+
+BOOL ui_icon_override_get( const WCHAR *key, WCHAR *src, int len )
+{
+    WCHAR name[MAX_PATH];
+    HKEY hkey;
+    DWORD type, size = len * sizeof(WCHAR);
+    BOOL ok = FALSE;
+
+    if (!key || !key[0]) return FALSE;
+    ovr_key_name( key, name, ARRAY_SIZE(name) );
+    if (RegOpenKeyExW( HKEY_CURRENT_USER, OVR_KEY, 0, KEY_READ, &hkey )) return FALSE;
+    if (!RegQueryValueExW( hkey, name, NULL, &type, (BYTE *)src, &size ) && type == REG_SZ && src[0])
+    {
+        src[len - 1] = 0;
+        ok = GetFileAttributesW( src ) != INVALID_FILE_ATTRIBUTES;
+    }
+    RegCloseKey( hkey );
+    return ok;
+}
+
+void ui_icon_override_set( const WCHAR *key, const WCHAR *src )
+{
+    WCHAR name[MAX_PATH];
+    HKEY hkey;
+
+    if (!key || !key[0]) return;
+    ovr_key_name( key, name, ARRAY_SIZE(name) );
+    if (RegCreateKeyExW( HKEY_CURRENT_USER, OVR_KEY, 0, NULL, 0, KEY_WRITE, NULL, &hkey, NULL )) return;
+    if (src && src[0]) RegSetValueExW( hkey, name, 0, REG_SZ, (const BYTE *)src, (lstrlenW( src ) + 1) * sizeof(WCHAR) );
+    else RegDeleteValueW( hkey, name );
+    RegCloseKey( hkey );
+    ovr_generation++;
+}
+
+static HICON argb_to_icon( const DWORD *px, int size )
+{
+    struct ui_canvas cv;
+    ICONINFO ii;
+    HBITMAP mask;
+    HICON icon = NULL;
+
+    memset( &cv, 0, sizeof(cv) );
+    if (!ui_canvas_resize( &cv, size, size )) return NULL;
+    memcpy( cv.bits, px, (size_t)size * size * sizeof(DWORD) );
+    mask = CreateBitmap( size, size, 1, 1, NULL );
+    SelectObject( cv.dc, cv.old );
+    cv.old = NULL;
+    memset( &ii, 0, sizeof(ii) );
+    ii.fIcon = TRUE;
+    ii.hbmMask = mask;
+    ii.hbmColor = cv.bmp;
+    icon = CreateIconIndirect( &ii );
+    if (mask) DeleteObject( mask );
+    ui_canvas_free( &cv );
+    return icon;
+}
+
+/* any picture / .ico / .exe / .dll as an icon of the given size */
+static HICON icon_from_source( const WCHAR *src, int size )
+{
+    DWORD *px = calloc( (size_t)size * size, sizeof(DWORD) );
+    HICON icon = NULL;
+
+    if (!px) return NULL;
+    if (ui_load_image_argb( src, size, px )) icon = argb_to_icon( px, size );
+    free( px );
+    return icon;
+}
+
+HICON ui_file_icon( const WCHAR *path, BOOL large )
+{
+    WCHAR src[MAX_PATH];
+
+    if (path && ui_icon_override_get( path, src, ARRAY_SIZE(src) ))
+    {
+        HICON icon = icon_from_source( src, large ? 48 : 24 );
+
+        if (icon) return icon;
+    }
+    return file_icon_real( path, large );
+}
+
+/* built-in glyphs (power, documents, pictures, settings, user, menu, search...) can be replaced too */
+static const WCHAR *glyph_key( int kind )
+{
+    switch (kind)
+    {
+    case GLYPH_POWER:   return L"@power";
+    case GLYPH_GEAR:    return L"@settings";
+    case GLYPH_DOC:     return L"@documents";
+    case GLYPH_PICTURE: return L"@pictures";
+    case GLYPH_USER:    return L"@user";
+    case GLYPH_MENU:    return L"@menu";
+    case GLYPH_SEARCH:  return L"@search";
+    case GLYPH_FOLDER:  return L"@folder";
+    case GLYPH_APPS:    return L"@apps";
+    default:            return NULL;
+    }
+}
+
+const WCHAR *ui_glyph_override_key( int kind ) { return glyph_key( kind ); }
+
+void ui_draw_glyph( HDC hdc, int kind, int cx, int cy, int size, COLORREF color )
+{
+    static HICON cache[GLYPH_RUN + 1];
+    static int cache_gen[GLYPH_RUN + 1];
+    const WCHAR *key = (kind >= 0 && kind <= GLYPH_RUN) ? glyph_key( kind ) : NULL;
+
+    if (key)
+    {
+        if (cache_gen[kind] != ovr_generation)
+        {
+            WCHAR src[MAX_PATH];
+
+            if (cache[kind]) { DestroyIcon( cache[kind] ); cache[kind] = NULL; }
+            if (ui_icon_override_get( key, src, ARRAY_SIZE(src) )) cache[kind] = icon_from_source( src, 64 );
+            cache_gen[kind] = ovr_generation;
+        }
+        if (cache[kind])
+        {
+            DrawIconEx( hdc, cx - size / 2, cy - size / 2, cache[kind], size, size, 0, NULL, DI_NORMAL );
+            return;
+        }
+    }
+    draw_glyph_builtin( hdc, kind, cx, cy, size, color );
+}
+
+static const WCHAR icon_filter[] =
+    L"Pictures, icons and programs\0*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.exe;*.dll\0All files (*.*)\0*.*\0\0";
+
+/* asks for a picture / icon / exe and stores it as the icon of `key` (a path or an "@name") */
+BOOL ui_choose_icon( HWND owner, const WCHAR *key )
+{
+    WCHAR path[MAX_PATH];
+
+    if (!ui_browse_file( owner, path, ARRAY_SIZE(path), icon_filter )) return FALSE;
+    ui_icon_override_set( key, path );
+    return TRUE;
+}
+
+/* Fake application: a Start-menu / desktop shortcut made from any program or picture. The chosen
+ * file is what it launches; optionally another picture or exe supplies its icon. */
+BOOL ui_fake_app_create( HWND owner, int csidl, WCHAR *lnk_out, int len )
+{
+    static const WCHAR target_filter[] = L"Programs and pictures\0*.exe;*.lnk;*.bat;*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.ico\0All files (*.*)\0*.*\0\0";
+    WCHAR target[MAX_PATH], dir[MAX_PATH], lnk[MAX_PATH], name[96], icon_src[MAX_PATH];
+    const WCHAR *ext;
+    IShellLinkW *link = NULL;
+    IPersistFile *pf = NULL;
+    HRESULT init, hr;
+    BOOL ok = FALSE, custom_icon = FALSE;
+    int i;
+
+    if (!ui_browse_file( owner, target, ARRAY_SIZE(target), target_filter )) return FALSE;
+    if (FAILED( SHGetFolderPathW( NULL, csidl, NULL, 0, dir ) )) return FALSE;
+    if (csidl == CSIDL_PROGRAMS)
+    {
+        lstrcatW( dir, L"\\Custom Apps" );
+        CreateDirectoryW( dir, NULL );
+    }
+
+    ui_display_name( target, name, ARRAY_SIZE(name) );
+    for (i = 0; name[i]; i++) if (wcschr( L"\\/:*?\"<>|", name[i] )) name[i] = '_';
+    if (!name[0]) lstrcpyW( name, L"App" );
+    wsprintfW( lnk, L"%s\\%s.lnk", dir, name );
+
+    icon_src[0] = 0;
+    if (MessageBoxW( owner, L"Use a different picture, icon or program for this app's icon?", L"New app",
+                     MB_YESNO | MB_ICONQUESTION ) == IDYES)
+        custom_icon = ui_browse_file( owner, icon_src, ARRAY_SIZE(icon_src), icon_filter );
+
+    init = CoInitialize( NULL );
+    hr = CoCreateInstance( &CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link );
+    if (SUCCEEDED( hr ))
+    {
+        IShellLinkW_SetPath( link, target );
+        ext = wcsrchr( target, '.' );
+        if (ext && !lstrcmpiW( ext, L".exe" ) && !custom_icon) IShellLinkW_SetIconLocation( link, target, 0 );
+        hr = IShellLinkW_QueryInterface( link, &IID_IPersistFile, (void **)&pf );
+        if (SUCCEEDED( hr ))
+        {
+            ok = SUCCEEDED( IPersistFile_Save( pf, lnk, TRUE ) );
+            IPersistFile_Release( pf );
+        }
+        IShellLinkW_Release( link );
+    }
+    if (SUCCEEDED( init )) CoUninitialize();
+    if (!ok) return FALSE;
+
+    if (custom_icon) ui_icon_override_set( lnk, icon_src );
+    else
+    {
+        ext = wcsrchr( target, '.' );
+        if (ext && wcsstr( L".png.jpg.jpeg.bmp.gif.ico", ext )) ui_icon_override_set( lnk, target );
+    }
+    if (lnk_out) lstrcpynW( lnk_out, lnk, len );
     return TRUE;
 }

@@ -133,6 +133,7 @@ struct tb_settings
     int      sp_power_pos;         /* SP_POWER_* */
     BOOL     sp_power_attach;      /* taskbar on the left: panel flush with the screen edge */
     BOOL     sp_show_user;         /* picture + name section */
+    BOOL     sp_glass;             /* liquid glass on the Start panel background only */
     int      sp_user_size;         /* 24..128 */
     int      sp_user_shape;        /* SP_SHAPE_* */
     int      sp_user_name_size;    /* 10..28 */
@@ -235,6 +236,14 @@ extern BOOL     ui_icon_usable( HICON icon );
 extern BOOL     ui_shortcut_for_exe( const WCHAR *exe, WCHAR *lnk, int len );
 extern void     ui_fill_round( struct ui_canvas *c, const RECT *rc, COLORREF color, int alpha, int radius );
 extern void     ui_user_name( WCHAR *out, int len );
+
+/* user icon overrides (any picture / .ico / .exe), keyed by file path or an "@name" for built-in glyphs */
+extern BOOL     ui_icon_override_get( const WCHAR *key, WCHAR *src, int len );
+extern void     ui_icon_override_set( const WCHAR *key, const WCHAR *src );   /* NULL or "" resets */
+extern BOOL     ui_choose_icon( HWND owner, const WCHAR *key );
+extern const WCHAR *ui_glyph_override_key( int kind );
+/* fake apps: a shortcut made from any program/picture, created in the given CSIDL folder */
+extern BOOL     ui_fake_app_create( HWND owner, int csidl, WCHAR *lnk_out, int len );
 
 /* Windows 10 style (owner-drawn, with icons) context menus */
 extern int      ui_track_menu( HMENU menu, UINT flags, int x, int y, HWND owner );

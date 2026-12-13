@@ -1,3 +1,29 @@
+# Native File Explorer (explorer.exe) - ribbon window
+
+The File Explorer window is part of `overlay/programs/explorer/explorer.c` (section "Native File Explorer window"), inside
+explorer.exe. It replaces Wine's own folder window as the default (the Files app, winshellfm.exe,
+stays available: Settings > Start > untick "Use the built-in File Explorer").
+
+Look: Windows 10 File Explorer.
+- Ribbon with **File / Home / Share / View** tabs (collapsible with the arrow, double-click a tab or Ctrl+F1).
+- Navigation row: Back / Forward / Up, clickable **breadcrumb address bar** (click empty space to type a path), Refresh, **search box**
+  (live filter; Enter searches sub-folders; Esc clears).
+- **Navigation pane**: Quick access (Desktop, Documents, Pictures, Music, Videos + folders you pin), This PC with drives and folders; drag the splitter.
+- File list: Details / Tiles / Large / Extra large / Small / List, sortable columns, natural name sort, rename (F2), rubber-band select.
+- **Details pane** (Alt+P): big icon and properties (size, type, dates, attributes, location, drive usage). No file content preview.
+- Status bar with item / selection counts and view buttons.
+
+Commands: Copy, Cut, Paste, Paste shortcut, Copy path, Move to / Copy to, Delete (Recycle Bin; Shift+Del = permanent), Rename,
+New folder, New text document, New shortcut, Properties, Open, Open with, Select all / none / invert, Create shortcut, Desktop shortcut,
+Pin to Quick access, New window, Command prompt, Show hidden items, File name extensions.
+Right-click menus for items, empty space and navigation pane folders. Keyboard: Ctrl+C/X/V/A, Del, F2, F5, F4 / Ctrl+L, Ctrl+E / Ctrl+F,
+Ctrl+N, Ctrl+Shift+N, Ctrl+W, Alt+Left / Right / Up, Backspace, Enter.
+The list refreshes by itself when the folder changes. View, sort, panes and window size are remembered
+(`HKCU\Software\Wine\Explorer\FileManager`).
+
+Not done (compared with the Files app): drag and drop of files, tabs, archives as folders, Winlator backup, file preview, UNC/network browsing.
+This code was never compiled or run by its author; send the first build log if it fails.
+
 # File manager (File Explorer window) and file dialogs
 
 **Which window opens?** Your Files app (winshellfm.exe) when it is installed - see FILES_APP_NOTES.md.

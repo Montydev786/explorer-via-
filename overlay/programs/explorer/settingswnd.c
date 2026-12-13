@@ -30,6 +30,7 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <shlobj.h>
 
 #include "explorer_private.h"
 #include "resource.h"
@@ -59,7 +60,9 @@ enum
 {
     ACT_NONE, ACT_WALLPAPER, ACT_START_IMAGE, ACT_START_DEFAULT, ACT_USER_IMAGE, ACT_USER_IMAGE_CLEAR,
     ACT_SHUFFLE, ACT_PIN_ADD, ACT_PIN_REMOVE, ACT_TILE_ADD, ACT_TILE_REMOVE, ACT_LINK_ADD_BUILTIN,
-    ACT_LINK_ADD_FILE, ACT_LINK_REMOVE, ACT_RESET, ACT_DESK_SIZE, ACT_DESK_RESETPOS
+    ACT_LINK_ADD_FILE, ACT_LINK_REMOVE, ACT_RESET, ACT_DESK_SIZE, ACT_DESK_RESETPOS,
+    ACT_APP_LIST, ACT_APP_TILE, ACT_APP_PIN, ACT_APP_DESK, ACT_ICON_POWER, ACT_ICON_DOCS, ACT_ICON_PICS,
+    ACT_ICON_SETTINGS, ACT_ICON_USER, ACT_ICON_MENU, ACT_ICON_RESET_ALL
 };
 
 struct widget
@@ -325,6 +328,7 @@ static void build_start(void)
 
     heading( L"User picture and name" );
     toggle( L"Show the user section in the Start panel", &tb_cfg.sp_show_user );
+    toggle( L"Liquid glass on the Start panel (background only)", &tb_cfg.sp_glass );
     button( L"Choose a picture...", ACT_USER_IMAGE, GLYPH_PICTURE );
     button( L"Remove the picture", ACT_USER_IMAGE_CLEAR, GLYPH_CLOSE );
     combo( L"Picture shape", &tb_cfg.sp_user_shape, shape_names, 3 );
@@ -351,6 +355,7 @@ static void build_apps(void)
         row( name, GLYPH_APPS, ACT_PIN_REMOVE, i );
     }
     button( L"Add a shortcut or program...", ACT_PIN_ADD, GLYPH_PIN );
+    button( L"Add a custom app (any program or picture)...", ACT_APP_PIN, GLYPH_PIN );
 
     heading( L"Start tiles" );
     for (i = 0; i < tb_cfg.tile_count; i++)
@@ -359,6 +364,17 @@ static void build_apps(void)
         row( name, GLYPH_START, ACT_TILE_REMOVE, i );
     }
     button( L"Add a tile...", ACT_TILE_ADD, GLYPH_PIN );
+    button( L"Add a custom app as a tile...", ACT_APP_TILE, GLYPH_PIN );
+    button( L"Add a custom app to the app list...", ACT_APP_LIST, GLYPH_PIN );
+    button( L"Add a custom app to the desktop...", ACT_APP_DESK, GLYPH_PIN );
+    heading( L"Start panel icons (power, documents, pictures...)" );
+    button( L"Change the power button icon...", ACT_ICON_POWER, GLYPH_POWER );
+    button( L"Change the documents icon...", ACT_ICON_DOCS, GLYPH_DOC );
+    button( L"Change the pictures icon...", ACT_ICON_PICS, GLYPH_PICTURE );
+    button( L"Change the settings icon...", ACT_ICON_SETTINGS, GLYPH_GEAR );
+    button( L"Change the user icon...", ACT_ICON_USER, GLYPH_USER );
+    button( L"Change the menu icon...", ACT_ICON_MENU, GLYPH_MENU );
+    button( L"Use all original built-in icons", ACT_ICON_RESET_ALL, GLYPH_REFRESH );
     note( L"Drag tiles in the Start panel to move them, right-click a tile for its size (square 1-8, vertical or horizontal rectangle 1-5) and colour." );
 
     heading( L"Start links" );
@@ -371,8 +387,8 @@ static void build_apps(void)
     button( L"Add a program or file as a link...", ACT_LINK_ADD_FILE, GLYPH_RUN );
 
     heading( L"File manager" );
-    toggle( L"Use Wine's built-in File Explorer window instead of Files (WinShellFM)", &tb_cfg.builtin_fm );
-    note( L"Folders open in Files (winshellfm.exe) when it is installed. If it is missing or fails to start, the built-in window is used automatically." );
+    toggle( L"Use the built-in File Explorer (ribbon window) instead of the Files app (WinShellFM)", &tb_cfg.builtin_fm );
+    note( L"On: folders open in the built-in File Explorer with ribbon, navigation pane and details pane. Off: they open in the Files app (winshellfm.exe) when it is installed; if it is missing or fails, the built-in window is used." );
 }
 
 static void build_desktop(void)
@@ -596,6 +612,23 @@ static void position_edits(void)
         }
         if (!shown) ShowWindow( edit_text, SW_HIDE );
     }
+}
+
+static void focus_edit( HWND e )
+{
+    if (e && IsWindowVisible( e )) SetFocus( e );
+}
+
+static void force_foreground_win( HWND hwnd )
+{
+    HWND fg = GetForegroundWindow();
+    DWORD me = GetCurrentThreadId(), other = fg ? GetWindowThreadProcessId( fg, NULL ) : 0;
+    BOOL attached = other && other != me && AttachThreadInput( me, other, TRUE );
+
+    SetForegroundWindow( hwnd );
+    BringWindowToTop( hwnd );
+    SetActiveWindow( hwnd );
+    if (attached) AttachThreadInput( me, other, FALSE );
 }
 
 static void relayout(void)
@@ -1181,6 +1214,38 @@ static void do_action( const struct widget *w, int x, int y )
     case ACT_PIN_ADD:
         if (ui_browse_file( win, path, ARRAY_SIZE(path), exe_filter ) && tb_pin_add( path )) { tb_settings_apply(); rebuild_current(); }
         break;
+    case ACT_APP_LIST:
+    case ACT_APP_TILE:
+    case ACT_APP_PIN:
+    case ACT_APP_DESK:
+    {
+        WCHAR lnk[MAX_PATH];
+
+        if (ui_fake_app_create( win, action == ACT_APP_DESK ? CSIDL_DESKTOPDIRECTORY : CSIDL_PROGRAMS, lnk, ARRAY_SIZE(lnk) ))
+        {
+            if (action == ACT_APP_TILE) tb_tile_add( lnk );
+            else if (action == ACT_APP_PIN) tb_pin_add( lnk );
+            else if (action == ACT_APP_DESK) desktop_icons_changed();
+            tb_settings_apply();
+            rebuild_current();
+        }
+        break;
+    }
+    case ACT_ICON_POWER:    ui_choose_icon( win, L"@power" );     tb_settings_apply(); break;
+    case ACT_ICON_DOCS:     ui_choose_icon( win, L"@documents" ); tb_settings_apply(); break;
+    case ACT_ICON_PICS:     ui_choose_icon( win, L"@pictures" );  tb_settings_apply(); break;
+    case ACT_ICON_SETTINGS: ui_choose_icon( win, L"@settings" );  tb_settings_apply(); break;
+    case ACT_ICON_USER:     ui_choose_icon( win, L"@user" );      tb_settings_apply(); break;
+    case ACT_ICON_MENU:     ui_choose_icon( win, L"@menu" );      tb_settings_apply(); break;
+    case ACT_ICON_RESET_ALL:
+    {
+        static const WCHAR *const keys[] = { L"@power", L"@documents", L"@pictures", L"@settings", L"@user", L"@menu" };
+        int k;
+
+        for (k = 0; k < (int)ARRAY_SIZE(keys); k++) ui_icon_override_set( keys[k], NULL );
+        tb_settings_apply();
+        break;
+    }
     case ACT_PIN_REMOVE:
         tb_pin_remove( index );
         tb_settings_apply();
@@ -1444,6 +1509,17 @@ static LRESULT CALLBACK settings_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         hit_test( x, y, &kind, &idx );
         press_kind = kind;
         press_idx = idx;
+        if (kind == 1 && widgets[idx].type == W_TEXT) focus_edit( edit_text );
+        else if (cur_cat < 0 && edit_search && IsWindowVisible( edit_search ))
+        {
+            RECT er;
+            POINT pt = { x, y };
+
+            GetWindowRect( edit_search, &er );
+            MapWindowPoints( NULL, hwnd, (POINT *)&er, 2 );
+            InflateRect( &er, S( 10 ), S( 8 ) );
+            if (PtInRect( &er, pt )) focus_edit( edit_search );
+        }
         if (kind == 1 && widgets[idx].type == W_SLIDER)
         {
             drag_widget = idx;
@@ -1495,6 +1571,19 @@ static LRESULT CALLBACK settings_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         return 0;
     }
 
+    case WM_SETFOCUS:
+        if (cur_cat < 0) focus_edit( edit_search ); else focus_edit( edit_text );
+        return 0;
+
+    case WM_CHAR:
+        if (wp >= 32)
+        {
+            HWND e = cur_cat < 0 ? edit_search : edit_text;
+
+            if (e && IsWindowVisible( e )) { SetFocus( e ); SendMessageW( e, WM_CHAR, wp, lp ); }
+        }
+        return 0;
+
     case WM_CLOSE:
         DestroyWindow( hwnd );
         return 0;
@@ -1534,7 +1623,7 @@ void show_settings_window( HWND owner, int page )
         if (IsIconic( win )) ShowWindow( win, SW_RESTORE );
         go_page( page );
         ShowWindow( win, SW_SHOW );
-        SetForegroundWindow( win );
+        force_foreground_win( win );
         return;
     }
 
@@ -1566,5 +1655,5 @@ void show_settings_window( HWND owner, int page )
     if (!win) return;
     go_page( page );
     ShowWindow( win, SW_SHOW );
-    SetForegroundWindow( win );
+    force_foreground_win( win );
 }

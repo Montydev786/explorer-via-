@@ -229,6 +229,7 @@ static void desktopshellbrowserwindow_init(void);
 #define ID_DT_SNAP        2430
 #define ID_DT_RESETPOS    2431
 #define ID_DT_REFRESH     2432
+#define ID_DT_NEWAPP      2436
 #define ID_DT_WALLPAPER   2433
 #define ID_DT_PERSONALIZE 2434
 #define ID_DT_TASKBAR     2435
@@ -546,6 +547,16 @@ static BOOL add_launcher( const WCHAR *folder, const WCHAR *filename, int len_fi
     if (!(link = load_shelllink( launcher->path ))) goto error;
 
     launcher->icon = extract_icon( link, TRUE );
+    {
+        WCHAR ovr[MAX_PATH];
+
+        if (ui_icon_override_get( launcher->path, ovr, ARRAY_SIZE(ovr) ))     /* icon chosen by the user */
+        {
+            HICON custom = ui_file_icon( launcher->path, TRUE );
+
+            if (custom) { if (launcher->icon) DestroyIcon( launcher->icon ); launcher->icon = custom; }
+        }
+    }
     launcher->title = build_title( filename, len_filename );
     IShellLinkW_Release( link );
     /* a program without an icon gets the first letter of its name on a coloured tile */
@@ -1086,7 +1097,7 @@ static void show_icon_menu( HWND hwnd, struct launcher *l, int x, int y )
     if (cmd == ID_DI_OPEN) ShellExecuteW( NULL, L"open", l->path, NULL, NULL, 0 );
     else if (cmd == ID_DI_CHANGE)
     {
-        static const WCHAR filter[] = L"Pictures and icons (*.ico;*.bmp;*.png;*.jpg;*.jpeg;*.gif)\0*.ico;*.bmp;*.png;*.jpg;*.jpeg;*.gif\0All files (*.*)\0*.*\0\0";
+        static const WCHAR filter[] = L"Pictures, icons and programs\0*.ico;*.bmp;*.png;*.jpg;*.jpeg;*.gif;*.exe;*.dll\0All files (*.*)\0*.*\0\0";
         WCHAR path[MAX_PATH];
 
         if (ui_browse_file( hwnd, path, ARRAY_SIZE(path), filter ))
@@ -1130,6 +1141,7 @@ static void show_desktop_menu( HWND hwnd, int x, int y )
     AppendMenuW( menu, MF_POPUP, (UINT_PTR)view, L"View (icon size)" );
     AppendMenuW( menu, MF_STRING | (desk_snap ? MF_CHECKED : 0), ID_DT_SNAP, L"Align icons to grid" );
     AppendMenuW( menu, MF_STRING, ID_DT_RESETPOS, L"Reset icon positions" );
+    AppendMenuW( menu, MF_STRING, ID_DT_NEWAPP, L"New app shortcut (any program or picture)..." );
     AppendMenuW( menu, MF_STRING, ID_DT_REFRESH, L"Refresh" );
     AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
     AppendMenuW( menu, MF_STRING, ID_DT_WALLPAPER, L"Change wallpaper..." );
@@ -1163,6 +1175,9 @@ static void show_desktop_menu( HWND hwnd, int x, int y )
         }
         relayout_launchers();
         InvalidateRect( hwnd, NULL, TRUE );
+        break;
+    case ID_DT_NEWAPP:
+        if (ui_fake_app_create( hwnd, CSIDL_DESKTOPDIRECTORY, NULL, 0 )) refresh_desktop_icons( hwnd, FALSE );
         break;
     case ID_DT_REFRESH:
         refresh_desktop_icons( hwnd, FALSE );

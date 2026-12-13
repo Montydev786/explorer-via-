@@ -901,6 +901,48 @@ static void layout_panel(void)
     layout_cells();
 }
 
+/* ---- liquid glass: only the panel BACKGROUND is glass (blurred wallpaper + tint + light edge).
+ * Icons, tiles, text and glyphs are drawn afterwards, on top, completely unchanged. ---- */
+static struct ui_canvas glass_cv;
+static BOOL glass_valid;
+static int glass_x, glass_y;
+
+static void rebuild_glass( int x, int y )
+{
+    RECT all, strip;
+    COLORREF base = panel_bg();
+    int transp = max( 35, tb_cfg.transparency ), alpha = 255 * (100 - transp) / 100;
+
+    glass_valid = FALSE;
+    if (!tb_cfg.sp_glass || panel_w <= 0 || panel_h <= 0) return;
+    if (!ui_canvas_resize( &glass_cv, panel_w, panel_h )) return;
+
+    SetRect( &all, 0, 0, panel_w, panel_h );
+    FillRect( glass_cv.dc, &all, GetSysColorBrush( COLOR_DESKTOP ) );
+    SetViewportOrgEx( glass_cv.dc, -x, -y, NULL );
+    PaintDesktop( glass_cv.dc );
+    SetViewportOrgEx( glass_cv.dc, 0, 0, NULL );
+    GdiFlush();
+
+    ui_box_blur( &glass_cv, max( 2, tb_cfg.glass_blur ));
+    ui_fill( &glass_cv, &all, base, alpha );
+
+    /* soft light falling from the top, plus specular rim lines */
+    strip = all; strip.bottom = max( 4, panel_h * 40 / 100 );
+    ui_fill_gradient( &glass_cv, &strip, RGB(255,255,255), 70, 0, TRUE );
+    strip = all; strip.bottom = 1;
+    ui_fill( &glass_cv, &strip, RGB(255,255,255), 130 );
+    strip = all; strip.right = 1;
+    ui_fill( &glass_cv, &strip, RGB(255,255,255), 70 );
+    strip = all; strip.left = panel_w - 1;
+    ui_fill( &glass_cv, &strip, RGB(0,0,0), 50 );
+    strip = all; strip.top = panel_h - 1;
+    ui_fill( &glass_cv, &strip, RGB(0,0,0), 60 );
+    GdiFlush();
+    glass_x = x; glass_y = y;
+    glass_valid = TRUE;
+}
+
 static void position_panel(void)
 {
     RECT bar, start;
@@ -919,6 +961,7 @@ static void position_panel(void)
     }
     x = max( 0, min( x, sw - panel_w ));
     y = max( 0, min( y, sh - panel_h ));
+    rebuild_glass( x, y );
     SetWindowPos( panel, HWND_TOPMOST, x, y, panel_w, panel_h, SWP_NOACTIVATE );
 }
 
@@ -1093,11 +1136,86 @@ static void tiles_changed(void)
 {
     free_tile_icons();
     relayout();
+    {
+        RECT wr;
+
+        GetWindowRect( panel, &wr );
+        rebuild_glass( wr.left, wr.top );
+        InvalidateRect( panel, NULL, FALSE );
+    }
 }
 
 static void pin_to_taskbar( const WCHAR *path )
 {
     if (tb_pin_add( path )) tb_settings_apply();
+}
+
+static void refresh_all_icons(void)
+{
+    last_scan = 0;
+    scan_start_menu();
+    apply_filter();
+    free_tile_icons();
+    relayout();
+    InvalidateRect( panel, NULL, FALSE );
+}
+
+/* create a fake app (any program / picture) and put it where the user asked */
+static void add_custom_app( int where )
+{
+    WCHAR lnk[MAX_PATH];
+    int csidl = where == ID_SP_ADD_APP_DESK ? CSIDL_DESKTOPDIRECTORY : CSIDL_PROGRAMS;
+
+    menu_open = TRUE;
+    if (ui_fake_app_create( panel, csidl, lnk, ARRAY_SIZE(lnk) ))
+    {
+        switch (where)
+        {
+        case ID_SP_ADD_APP_TILE: tb_tile_add( lnk ); break;
+        case ID_SP_ADD_APP_PIN:  tb_pin_add( lnk ); tb_settings_apply(); break;
+        case ID_SP_ADD_APP_DESK: desktop_icons_changed(); break;
+        }
+        refresh_all_icons();
+    }
+    menu_open = FALSE;
+}
+
+static void show_add_app_menu( POINT screen )
+{
+    HMENU menu = CreatePopupMenu();
+    int cmd;
+
+    AppendMenuW( menu, MF_STRING, ID_SP_ADD_APP_LIST, L"New app in the app list..." );
+    AppendMenuW( menu, MF_STRING, ID_SP_ADD_APP_TILE, L"New app as a tile..." );
+    AppendMenuW( menu, MF_STRING, ID_SP_ADD_APP_PIN,  L"New app on the taskbar..." );
+    AppendMenuW( menu, MF_STRING, ID_SP_ADD_APP_DESK, L"New app on the desktop..." );
+    menu_open = TRUE;
+    cmd = ui_track_menu( menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, screen.x, screen.y, panel );
+    menu_open = FALSE;
+    DestroyMenu( menu );
+    if (cmd >= ID_SP_ADD_APP_LIST && cmd <= ID_SP_ADD_APP_DESK + 1) add_custom_app( cmd );
+}
+
+static void show_bar_menu( int idx, POINT screen )
+{
+    const WCHAR *key = ui_glyph_override_key( bar_glyph( idx ));
+    WCHAR src[MAX_PATH];
+    HMENU menu;
+    int cmd;
+
+    if (!key) return;
+    menu = CreatePopupMenu();
+    AppendMenuW( menu, MF_STRING, ID_SP_CHANGE_ICON, L"Change icon..." );
+    AppendMenuW( menu, MF_STRING | (ui_icon_override_get( key, src, ARRAY_SIZE(src) ) ? 0 : MF_GRAYED),
+                 ID_SP_RESET_ICON, L"Use the original icon" );
+    menu_open = TRUE;
+    cmd = ui_track_menu( menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, screen.x, screen.y, panel );
+    menu_open = FALSE;
+    DestroyMenu( menu );
+    if (cmd == ID_SP_CHANGE_ICON) { menu_open = TRUE; ui_choose_icon( panel, key ); menu_open = FALSE; }
+    else if (cmd == ID_SP_RESET_ICON) ui_icon_override_set( key, NULL );
+    else return;
+    InvalidateRect( panel, NULL, FALSE );
 }
 
 static void show_row_menu( int entry, POINT screen )
@@ -1111,6 +1229,10 @@ static void show_row_menu( int entry, POINT screen )
     AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
     AppendMenuW( menu, MF_STRING, ID_SP_PIN_START, L"Pin to Start" );
     AppendMenuW( menu, MF_STRING, ID_SP_PIN_TASKBAR, L"Pin to taskbar" );
+    AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+    AppendMenuW( menu, MF_STRING, ID_SP_CHANGE_ICON, L"Change icon..." );
+    AppendMenuW( menu, MF_STRING, ID_SP_RESET_ICON, L"Use the original icon" );
+    AppendMenuW( menu, MF_STRING, ID_SP_ADD_APP_LIST, L"Add a custom app..." );
 
     menu_open = TRUE;
     cmd = ui_track_menu( menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, screen.x, screen.y, panel );
@@ -1122,6 +1244,13 @@ static void show_row_menu( int entry, POINT screen )
     case ID_SP_OPEN:        launch( path ); break;
     case ID_SP_PIN_START:   if (tb_tile_add( path )) tiles_changed(); break;
     case ID_SP_PIN_TASKBAR: pin_to_taskbar( path ); break;
+    case ID_SP_CHANGE_ICON:
+        menu_open = TRUE;
+        if (ui_choose_icon( panel, path )) refresh_all_icons();
+        menu_open = FALSE;
+        break;
+    case ID_SP_RESET_ICON:  ui_icon_override_set( path, NULL ); refresh_all_icons(); break;
+    case ID_SP_ADD_APP_LIST: add_custom_app( ID_SP_ADD_APP_LIST ); break;
     }
 }
 
@@ -1155,6 +1284,10 @@ static void show_tile_menu( int t, POINT screen )
     AppendMenuW( menu, MF_STRING, ID_SP_UNPIN_START, L"Unpin from Start" );
     AppendMenuW( menu, MF_STRING, ID_SP_PIN_TASKBAR, L"Pin to taskbar" );
     AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+    AppendMenuW( menu, MF_STRING, ID_SP_CHANGE_ICON, L"Change icon..." );
+    AppendMenuW( menu, MF_STRING, ID_SP_RESET_ICON, L"Use the original icon" );
+    AppendMenuW( menu, MF_STRING, ID_SP_ADD_APP_TILE, L"Add a custom app tile..." );
+    AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
     AppendMenuW( menu, MF_STRING | (t == 0 ? MF_GRAYED : 0), ID_SP_MOVE_EARLIER, L"Move earlier" );
     AppendMenuW( menu, MF_STRING | (t == tb_cfg.tile_count - 1 ? MF_GRAYED : 0), ID_SP_MOVE_LATER, L"Move later" );
 
@@ -1181,6 +1314,13 @@ static void show_tile_menu( int t, POINT screen )
     case ID_SP_OPEN:          launch( path ); return;
     case ID_SP_UNPIN_START:   tb_tile_remove( t ); break;
     case ID_SP_PIN_TASKBAR:   pin_to_taskbar( path ); return;
+    case ID_SP_CHANGE_ICON:
+        menu_open = TRUE;
+        if (ui_choose_icon( panel, path )) refresh_all_icons();
+        menu_open = FALSE;
+        return;
+    case ID_SP_RESET_ICON:    ui_icon_override_set( path, NULL ); refresh_all_icons(); return;
+    case ID_SP_ADD_APP_TILE:  add_custom_app( ID_SP_ADD_APP_TILE ); return;
     case ID_SP_RANDCOLOR:
         tb_cfg.tiles[t].has_color = TRUE;
         tb_cfg.tiles[t].color = ui_hash_color( GetTickCount() * 2654435761u + (UINT)t );
@@ -1259,8 +1399,16 @@ static void paint_panel( HDC hdc )
 
     if (!ui_canvas_resize( &cv, panel_w, panel_h )) return;
     SetRect( &all, 0, 0, panel_w, panel_h );
-    ui_fill( &cv, &all, bg, 255 );
-    ui_fill( &cv, &r_bar, bar_bg, 255 );
+    if (tb_cfg.sp_glass && glass_valid && glass_cv.w == panel_w && glass_cv.h == panel_h)
+    {
+        memcpy( cv.bits, glass_cv.bits, (size_t)panel_w * panel_h * sizeof(DWORD) );
+        ui_fill( &cv, &r_bar, bar_bg, 90 );
+    }
+    else
+    {
+        ui_fill( &cv, &all, bg, 255 );
+        ui_fill( &cv, &r_bar, bar_bg, 255 );
+    }
     if (bar_expanded && power_vertical()) ui_fill( &cv, &r_bar, bg, 40 );
 
     /* ---- user section ---- */
@@ -1812,7 +1960,7 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
         WCHAR hint[64];
 
         create_fonts_and_brush();
-        edit = CreateWindowExW( 0, L"EDIT", NULL, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10,
+        edit = CreateWindowExW( 0, L"EDIT", NULL, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10,
                                 hwnd, (HMENU)ID_SEARCH_EDIT, GetModuleHandleW( NULL ), NULL );
         if (edit)
         {
@@ -1870,6 +2018,7 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
     {
         int x = (short)LOWORD( lp ), y = (short)HIWORD( lp );
 
+        if (edit && IsWindowVisible( edit ) && pt_in( &r_search, x, y )) { SetFocus( edit ); return 0; }
         if (in_scrollbar( x, y ))
         {
             int view = r_lbody.bottom - r_lbody.top, thumb_h = max( S( 24 ), view * view / max( 1, app_content_h ));
@@ -1995,6 +2144,8 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
         ClientToScreen( hwnd, &screen );
         if (h.kind == HIT_APP) show_row_menu( h.index, screen );
         else if (h.kind == HIT_TILE) show_tile_menu( h.index, screen );
+        else if (h.kind == HIT_BAR && h.index >= 0) show_bar_menu( h.index, screen );
+        else if (h.kind == HIT_NONE) show_add_app_menu( screen );
         return 0;
     }
 
@@ -2026,6 +2177,20 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
     case WM_ACTIVATE:
         if (LOWORD( wp ) == WA_INACTIVE && !menu_open && GetTickCount() - show_tick > SHOW_GRACE_MS)
             close_panel();
+        else if (LOWORD( wp ) != WA_INACTIVE && edit && IsWindowVisible( edit )) SetFocus( edit );
+        return 0;
+
+    /* the search box must always get the typing, even if focus landed on the panel itself */
+    case WM_SETFOCUS:
+        if (edit && IsWindowVisible( edit )) SetFocus( edit );
+        return 0;
+
+    case WM_CHAR:
+        if (edit && IsWindowVisible( edit ) && wp >= 32)
+        {
+            SetFocus( edit );
+            SendMessageW( edit, WM_CHAR, wp, lp );
+        }
         return 0;
 
     case WM_TIMER:
@@ -2069,6 +2234,20 @@ static BOOL ensure_panel(void)
     return panel != NULL;
 }
 
+/* SetForegroundWindow alone is refused when explorer is not the foreground process (typical on
+ * Winlator), which leaves the keyboard on another window: attach to its input queue first. */
+static void force_foreground( HWND hwnd )
+{
+    HWND fg = GetForegroundWindow();
+    DWORD me = GetCurrentThreadId(), other = fg ? GetWindowThreadProcessId( fg, NULL ) : 0;
+    BOOL attached = other && other != me && AttachThreadInput( me, other, TRUE );
+
+    SetForegroundWindow( hwnd );
+    BringWindowToTop( hwnd );
+    SetActiveWindow( hwnd );
+    if (attached) AttachThreadInput( me, other, FALSE );
+}
+
 BOOL show_start_panel( HWND owner )
 {
     if (tb_cfg.classic_start) return FALSE;
@@ -2088,7 +2267,7 @@ BOOL show_start_panel( HWND owner )
 
     show_tick = GetTickCount();
     ShowWindow( panel, SW_SHOW );
-    SetForegroundWindow( panel );
+    force_foreground( panel );
     if (edit && show_search) SetFocus( edit );
     SetTimer( panel, TIMER_WATCH, WATCH_MS, NULL );
     InvalidateRect( panel, NULL, FALSE );

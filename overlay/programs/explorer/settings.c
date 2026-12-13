@@ -209,7 +209,7 @@ void tb_settings_defaults(void)
     tb_cfg.date_format          = 0;
 
     tb_cfg.classic_start        = FALSE;
-    tb_cfg.builtin_fm           = FALSE;
+    tb_cfg.builtin_fm           = TRUE;
 
     tb_cfg.sp_layout            = SP_LIST_LEFT;
     tb_cfg.sp_list_mode         = SP_VIEW_LIST;
@@ -221,6 +221,7 @@ void tb_settings_defaults(void)
     tb_cfg.sp_power_pos         = SP_POWER_LEFT;
     tb_cfg.sp_power_attach      = FALSE;
     tb_cfg.sp_show_user         = TRUE;
+    tb_cfg.sp_glass             = TRUE;
     tb_cfg.sp_user_size         = 48;
     tb_cfg.sp_user_shape        = SP_SHAPE_CIRCLE;
     tb_cfg.sp_user_name_size    = 14;
@@ -269,6 +270,7 @@ static void apply_safe_mode(void)
     WARN( "previous explorer start did not finish: using safe settings\n" );
     tb_safe_mode = TRUE;
     tb_cfg.glass          = FALSE;
+    tb_cfg.sp_glass       = FALSE;
     tb_cfg.transparency   = 0;
     tb_cfg.window_theme   = TB_WINTHEME_OFF;
     tb_cfg.classic_start  = TRUE;
@@ -350,6 +352,7 @@ void tb_settings_load(void)
     read_int( key, L"SpPowerPos",         &tb_cfg.sp_power_pos, 0, 3 );
     read_bool( key, L"SpPowerAttach",     &tb_cfg.sp_power_attach );
     read_bool( key, L"SpShowUser",        &tb_cfg.sp_show_user );
+    read_bool( key, L"SpGlass",           &tb_cfg.sp_glass );
     read_int( key, L"SpUserSize",         &tb_cfg.sp_user_size, 24, 128 );
     read_int( key, L"SpUserShape",        &tb_cfg.sp_user_shape, 0, 2 );
     read_int( key, L"SpUserNameSize",     &tb_cfg.sp_user_name_size, 10, 28 );
@@ -522,6 +525,7 @@ void tb_settings_save(void)
     write_dword( key, L"SpPowerPos",         tb_cfg.sp_power_pos );
     write_dword( key, L"SpPowerAttach",      tb_cfg.sp_power_attach );
     write_dword( key, L"SpShowUser",         tb_cfg.sp_show_user );
+    write_dword( key, L"SpGlass",            tb_cfg.sp_glass );
     write_dword( key, L"SpUserSize",         tb_cfg.sp_user_size );
     write_dword( key, L"SpUserShape",        tb_cfg.sp_user_shape );
     write_dword( key, L"SpUserNameSize",     tb_cfg.sp_user_name_size );

@@ -68,6 +68,15 @@
 #define ID_SP_MOVE_LATER          2207
 #define ID_SP_SHUTDOWN            2208
 #define ID_SP_SETTINGS            2209
+#define ID_SP_CHANGE_ICON         2210
+#define ID_SP_RESET_ICON          2211
+#define ID_SP_ADD_APP_LIST        2212
+#define ID_SP_ADD_APP_TILE        2213
+#define ID_SP_ADD_APP_DESK        2214
+#define ID_SP_ADD_APP_PIN         2215
+#define ID_SHARED_ICON            2450
+#define ID_SHARED_ICON_RESET      2451
+#define ID_SHARED_ADD_APP         2452
 #define ID_SP_SHUFFLE             2300
 #define ID_SP_SIZE_BASE           2300    /* + shape * 10 + level */
 #define ID_SP_RANDCOLOR           2340
