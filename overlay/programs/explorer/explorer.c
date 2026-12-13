@@ -1217,7 +1217,7 @@ enum
     IDM_FOCUS_ADDRESS, IDM_FOCUS_SEARCH, IDM_FILETAB, IDM_QA_BASE = 3200   /* + index */
 };
 
-enum { VIEW_XLARGE, VIEW_LARGE, VIEW_SMALL, VIEW_LIST, VIEW_DETAILS, VIEW_TILES };
+enum { FMV_XLARGE, FMV_LARGE, FMV_SMALL, FMV_LIST, FMV_DETAILS, FMV_TILES };
 enum { SORT_NAME, SORT_DATE, SORT_TYPE, SORT_SIZE };
 
 /* own drawn command icons */
@@ -1277,7 +1277,7 @@ static int n_order;
 static WCHAR filter_text[128];
 
 /* settings */
-static int  view_mode = VIEW_DETAILS, sort_col = SORT_NAME, sort_desc;
+static int  view_mode = FMV_DETAILS, sort_col = SORT_NAME, sort_desc;
 static BOOL show_nav = TRUE, show_details = TRUE, show_hidden, show_ext = TRUE, ribbon_collapsed;
 static int  nav_w = 230, details_w = 270;
 
@@ -1297,7 +1297,6 @@ static BOOL editing_addr, dragging_split;
 static int drag_which, drag_x0, drag_w0;
 static int hot_nav = -1;                           /* 0 back 1 fwd 2 up 3 refresh */
 static BOOL clip_cut_active;
-static WCHAR cut_paths_first[MAX_PATH];
 static int sel_count;
 static ULONGLONG sel_bytes;
 static UINT cf_dropeffect;
@@ -1344,7 +1343,7 @@ static void reg_set( const WCHAR *name, DWORD v )
 
 static void load_prefs( void )
 {
-    view_mode      = min( (int)reg_get( L"View", VIEW_DETAILS ), VIEW_TILES );
+    view_mode      = min( (int)reg_get( L"View", FMV_DETAILS ), FMV_TILES );
     sort_col       = min( (int)reg_get( L"SortColumn", SORT_NAME ), SORT_SIZE );
     sort_desc      = reg_get( L"SortDescending", 0 ) != 0;
     show_nav       = reg_get( L"NavPane", 1 ) != 0;
@@ -1486,7 +1485,7 @@ static void draw_cmd_icon( HDC dc, int id, int x, int y, int s, BOOL enabled )
     COLORREF green = enabled ? RGB(60,160,70) : C_DISABLED;
     HPEN pen = CreatePen( PS_SOLID, max( 1, s / 14 ), dark ), open;
     HBRUSH white = CreateSolidBrush( C_WHITE ), none = GetStockObject( NULL_BRUSH ), ob;
-    int m = s / 2, q = s / 4, pw = max( 1, s / 14 );
+    int m = s / 2, q = s / 4;
 
     open = SelectObject( dc, pen );
     ob = SelectObject( dc, none );
@@ -1969,12 +1968,12 @@ static BOOL cmd_checked( int id )
     case IDM_DETAILSPANE: return show_details;
     case IDM_HIDDEN: return show_hidden;
     case IDM_EXTENSIONS: return show_ext;
-    case IDM_VIEW_XLARGE: return view_mode == VIEW_XLARGE;
-    case IDM_VIEW_LARGE: return view_mode == VIEW_LARGE;
-    case IDM_VIEW_SMALL: return view_mode == VIEW_SMALL;
-    case IDM_VIEW_LIST: return view_mode == VIEW_LIST;
-    case IDM_VIEW_DETAILS: return view_mode == VIEW_DETAILS;
-    case IDM_VIEW_TILES: return view_mode == VIEW_TILES;
+    case IDM_VIEW_XLARGE: return view_mode == FMV_XLARGE;
+    case IDM_VIEW_LARGE: return view_mode == FMV_LARGE;
+    case IDM_VIEW_SMALL: return view_mode == FMV_SMALL;
+    case IDM_VIEW_LIST: return view_mode == FMV_LIST;
+    case IDM_VIEW_DETAILS: return view_mode == FMV_DETAILS;
+    case IDM_VIEW_TILES: return view_mode == FMV_TILES;
     }
     return FALSE;
 }
@@ -2277,9 +2276,9 @@ static void paint_status( HDC dc )
     t = rc; t.left += S(10); t.right = r_view_det.left - S(8);
     text_out( dc, status_text, &t, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS, C_GRAY, font_ui );
 
-    if (view_mode == VIEW_DETAILS) fill( dc, &r_view_det, RGB(205,232,255) );
+    if (view_mode == FMV_DETAILS) fill( dc, &r_view_det, RGB(205,232,255) );
     else if (hot_rr == 3001) fill( dc, &r_view_det, C_HOVER );
-    if (view_mode == VIEW_LARGE) fill( dc, &r_view_large, RGB(205,232,255) );
+    if (view_mode == FMV_LARGE) fill( dc, &r_view_large, RGB(205,232,255) );
     else if (hot_rr == 3002) fill( dc, &r_view_large, C_HOVER );
     draw_cmd_icon( dc, I_VIEW_DET, r_view_det.left + S(4), r_view_det.top + S(4), S(14), TRUE );
     draw_cmd_icon( dc, I_VIEW_L, r_view_large.left + S(4), r_view_large.top + S(4), S(14), TRUE );
@@ -2550,10 +2549,10 @@ static void apply_view( void )
 
     switch (view_mode)
     {
-    case VIEW_XLARGE: case VIEW_LARGE: view = LV_VIEW_ICON; break;
-    case VIEW_SMALL: view = LV_VIEW_SMALLICON; break;
-    case VIEW_LIST: view = LV_VIEW_LIST; break;
-    case VIEW_TILES: view = LV_VIEW_TILE; break;
+    case FMV_XLARGE: case FMV_LARGE: view = LV_VIEW_ICON; break;
+    case FMV_SMALL: view = LV_VIEW_SMALLICON; break;
+    case FMV_LIST: view = LV_VIEW_LIST; break;
+    case FMV_TILES: view = LV_VIEW_TILE; break;
     }
     SendMessageW( list_wnd, LVM_SETVIEW, view, 0 );
     if (view == LV_VIEW_TILE)
@@ -2562,14 +2561,14 @@ static void apply_view( void )
 
         memset( &tv, 0, sizeof(tv) );
         tv.cbSize = sizeof(tv);
-        tv.dwMask = LVTVIF_FIXEDSIZE | LVTVIF_BORDER;
+        tv.dwMask = LVTVIF_FIXEDSIZE;
         tv.dwFlags = LVTVIF_FIXEDSIZE;
         tv.sizeTile.cx = S(250); tv.sizeTile.cy = S(54);
         tv.cLines = 2;
         SendMessageW( list_wnd, LVM_SETTILEVIEWINFO, 0, (LPARAM)&tv );
     }
-    if (view_mode == VIEW_XLARGE) SendMessageW( list_wnd, LVM_SETICONSPACING, 0, MAKELPARAM( S(120), S(120) ) );
-    else if (view_mode == VIEW_LARGE) SendMessageW( list_wnd, LVM_SETICONSPACING, 0, MAKELPARAM( S(92), S(84) ) );
+    if (view_mode == FMV_XLARGE) SendMessageW( list_wnd, LVM_SETICONSPACING, 0, MAKELPARAM( S(120), S(120) ) );
+    else if (view_mode == FMV_LARGE) SendMessageW( list_wnd, LVM_SETICONSPACING, 0, MAKELPARAM( S(92), S(84) ) );
     InvalidateRect( list_wnd, NULL, TRUE );
 }
 
@@ -3738,12 +3737,12 @@ static void context_menu( BOOL on_item, int x, int y )
     }
     else
     {
-        AppendMenuW( view, MF_STRING | (view_mode == VIEW_XLARGE ? MF_CHECKED : 0), IDM_VIEW_XLARGE, L"Extra large icons" );
-        AppendMenuW( view, MF_STRING | (view_mode == VIEW_LARGE ? MF_CHECKED : 0), IDM_VIEW_LARGE, L"Large icons" );
-        AppendMenuW( view, MF_STRING | (view_mode == VIEW_SMALL ? MF_CHECKED : 0), IDM_VIEW_SMALL, L"Small icons" );
-        AppendMenuW( view, MF_STRING | (view_mode == VIEW_LIST ? MF_CHECKED : 0), IDM_VIEW_LIST, L"List" );
-        AppendMenuW( view, MF_STRING | (view_mode == VIEW_DETAILS ? MF_CHECKED : 0), IDM_VIEW_DETAILS, L"Details" );
-        AppendMenuW( view, MF_STRING | (view_mode == VIEW_TILES ? MF_CHECKED : 0), IDM_VIEW_TILES, L"Tiles" );
+        AppendMenuW( view, MF_STRING | (view_mode == FMV_XLARGE ? MF_CHECKED : 0), IDM_VIEW_XLARGE, L"Extra large icons" );
+        AppendMenuW( view, MF_STRING | (view_mode == FMV_LARGE ? MF_CHECKED : 0), IDM_VIEW_LARGE, L"Large icons" );
+        AppendMenuW( view, MF_STRING | (view_mode == FMV_SMALL ? MF_CHECKED : 0), IDM_VIEW_SMALL, L"Small icons" );
+        AppendMenuW( view, MF_STRING | (view_mode == FMV_LIST ? MF_CHECKED : 0), IDM_VIEW_LIST, L"List" );
+        AppendMenuW( view, MF_STRING | (view_mode == FMV_DETAILS ? MF_CHECKED : 0), IDM_VIEW_DETAILS, L"Details" );
+        AppendMenuW( view, MF_STRING | (view_mode == FMV_TILES ? MF_CHECKED : 0), IDM_VIEW_TILES, L"Tiles" );
         AppendMenuW( sort, MF_STRING | (sort_col == SORT_NAME ? MF_CHECKED : 0), IDM_SORT_NAME, L"Name" );
         AppendMenuW( sort, MF_STRING | (sort_col == SORT_DATE ? MF_CHECKED : 0), IDM_SORT_DATE, L"Date modified" );
         AppendMenuW( sort, MF_STRING | (sort_col == SORT_TYPE ? MF_CHECKED : 0), IDM_SORT_TYPE, L"Type" );
@@ -3839,12 +3838,12 @@ static void do_command( int id )
     case IDM_HIDDEN: show_hidden = !show_hidden; save_prefs(); fill_quick_access(); reload_folder( TRUE ); break;
     case IDM_EXTENSIONS: show_ext = !show_ext; save_prefs(); InvalidateRect( list_wnd, NULL, TRUE ); break;
     case IDM_RIBBON_TOGGLE: ribbon_collapsed = !ribbon_collapsed; save_prefs(); relayout(); break;
-    case IDM_VIEW_XLARGE: set_view( VIEW_XLARGE ); break;
-    case IDM_VIEW_LARGE: set_view( VIEW_LARGE ); break;
-    case IDM_VIEW_SMALL: set_view( VIEW_SMALL ); break;
-    case IDM_VIEW_LIST: set_view( VIEW_LIST ); break;
-    case IDM_VIEW_DETAILS: set_view( VIEW_DETAILS ); break;
-    case IDM_VIEW_TILES: set_view( VIEW_TILES ); break;
+    case IDM_VIEW_XLARGE: set_view( FMV_XLARGE ); break;
+    case IDM_VIEW_LARGE: set_view( FMV_LARGE ); break;
+    case IDM_VIEW_SMALL: set_view( FMV_SMALL ); break;
+    case IDM_VIEW_LIST: set_view( FMV_LIST ); break;
+    case IDM_VIEW_DETAILS: set_view( FMV_DETAILS ); break;
+    case IDM_VIEW_TILES: set_view( FMV_TILES ); break;
     case IDM_SORT_NAME: apply_sort( SORT_NAME, -1 ); break;
     case IDM_SORT_DATE: apply_sort( SORT_DATE, -1 ); break;
     case IDM_SORT_TYPE: apply_sort( SORT_TYPE, -1 ); break;
@@ -4114,7 +4113,7 @@ static void list_item_text( NMLVDISPINFOW *di )
             case 2: lstrcpyW( buf, it->label ); break;
             case 3: if (!(it->attr & FILE_ATTRIBUTE_DIRECTORY)) { ULONGLONG kb = (it->size + 1023) / 1024; wsprintfW( buf, L"%u KB", (UINT)kb ); if (kb >= 10 * 1024 * 1024) wsprintfW( buf, L"%u GB", (UINT)(kb >> 20) ); } break;
             }
-            if (view_mode == VIEW_TILES && di->item.iSubItem == 2) {}
+            if (view_mode == FMV_TILES && di->item.iSubItem == 2) {}
         }
         else
         {
@@ -4514,8 +4513,8 @@ static LRESULT CALLBACK main_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
             return 0;
         }
         if (h == 2000) { do_command( IDM_RIBBON_TOGGLE ); return 0; }
-        if (h == 3001) { set_view( VIEW_DETAILS ); return 0; }
-        if (h == 3002) { set_view( VIEW_LARGE ); return 0; }
+        if (h == 3001) { set_view( FMV_DETAILS ); return 0; }
+        if (h == 3002) { set_view( FMV_LARGE ); return 0; }
         if (h >= 0 && h < MAX_RR) { press_rr = h; SetCapture( hwnd ); InvalidateRect( hwnd, NULL, FALSE ); return 0; }
         if (hit_nav( x, y ) >= 0) { press_rr = 5000 + hit_nav( x, y ); SetCapture( hwnd ); return 0; }
         if ((h = hit_crumb( x, y )) >= 0) { navigate( crumbs[h].path, TRUE ); return 0; }
