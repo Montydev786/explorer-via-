@@ -26,7 +26,7 @@ name: Build custom explorer.exe
 
 on:
   workflow_dispatch:
-  push:
+ # push:
     paths:
       - 'overlay/**'
       - 'setup/**'
@@ -177,6 +177,32 @@ jobs:
             make 2>&1 | tee -a ../../build.log
           fi
 
+      # Windows 10 style Open / Save dialog (comdlg32 from your Winlator2WindowDesktop upload).
+      # Built AFTER the main build and allowed to fail on its own, so a problem in the dialog can
+      # never stop explorer.exe / setup_explorer.exe from being produced. Its log is uploaded.
+      - name: Build comdlg32 (Windows 10 style file dialog, optional)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          SRC=overlay-repo/overlay/dlls/comdlg32
+          DST=wine-src/dlls/comdlg32
+          if [ -d "$SRC" ]; then cp -rv "$SRC"/. "$DST"/ > /dev/null; fi
+          cd wine-src/build-pe
+          make -j"$(nproc)" dlls/comdlg32/i386-windows/comdlg32.dll dlls/comdlg32/x86_64-windows/comdlg32.dll 2>&1 | tee ../../build_comdlg32.log || \
+            make dlls/comdlg32/i386-windows/comdlg32.dll dlls/comdlg32/x86_64-windows/comdlg32.dll 2>&1 | tee -a ../../build_comdlg32.log
+
+      # Windows 10 title bar buttons: win32u (the DLL that draws the caption buttons). Optional, same rules.
+      - name: Build win32u (Windows 10 title bar buttons, optional)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          SRC=overlay-repo/overlay/dlls/win32u
+          DST=wine-src/dlls/win32u
+          if [ -d "$SRC" ]; then cp -rv "$SRC"/. "$DST"/ > /dev/null; fi
+          cd wine-src/build-pe
+          make -j"$(nproc)" dlls/win32u/i386-windows/win32u.dll dlls/win32u/x86_64-windows/win32u.dll 2>&1 | tee ../../build_win32u.log || \
+            make dlls/win32u/i386-windows/win32u.dll dlls/win32u/x86_64-windows/win32u.dll 2>&1 | tee -a ../../build_win32u.log
+
       # Runs whether the steps above succeeded or failed.
       - name: Upload build logs
         if: always()
@@ -186,6 +212,8 @@ jobs:
           path: |
             configure.log
             build.log
+            build_comdlg32.log
+            build_win32u.log
             fm-out/build_fm_x86.log
             fm-out/build_fm_x64.log
           if-no-files-found: warn
@@ -197,6 +225,10 @@ jobs:
           mkdir -p dist
           cp -v wine-src/build-pe/programs/explorer/i386-windows/explorer.exe   dist/explorer_i386.exe
           cp -v wine-src/build-pe/programs/explorer/x86_64-windows/explorer.exe dist/explorer_x86_64.exe
+          cp -v wine-src/build-pe/dlls/comdlg32/i386-windows/comdlg32.dll   dist/comdlg32_i386.dll   || true
+          cp -v wine-src/build-pe/dlls/comdlg32/x86_64-windows/comdlg32.dll dist/comdlg32_x86_64.dll || true
+          cp -v wine-src/build-pe/dlls/win32u/i386-windows/win32u.dll   dist/win32u_i386.dll   || true
+          cp -v wine-src/build-pe/dlls/win32u/x86_64-windows/win32u.dll dist/win32u_x86_64.dll || true
           for a in x86 x64; do
             if [ -s "fm-out/winshellfm_$a.exe" ]; then cp -v "fm-out/winshellfm_$a.exe" "dist/winshellfm_$a.exe"; fi
           done
@@ -213,6 +245,15 @@ jobs:
           mkdir -p setup-build
           cp overlay-repo/setup/setup_explorer.c overlay-repo/setup/setup_explorer.rc setup-build/
           cp dist/explorer_i386.exe dist/explorer_x86_64.exe setup-build/
+          # the file dialog is optional too: a placeholder tells setup to skip it
+          for a in i386 x86_64; do
+            if [ -s "dist/comdlg32_$a.dll" ]; then cp "dist/comdlg32_$a.dll" "setup-build/comdlg32_$a.dll"
+            else printf 'placeholder: file dialog not built' > "setup-build/comdlg32_$a.dll"; echo "::warning::comdlg32_$a.dll was not built - setup will not install it"; fi
+          done
+          for a in i386 x86_64; do
+            if [ -s "dist/win32u_$a.dll" ]; then cp "dist/win32u_$a.dll" "setup-build/win32u_$a.dll"
+            else printf 'placeholder: title bar not built' > "setup-build/win32u_$a.dll"; echo "::warning::win32u_$a.dll was not built - setup will not install it"; fi
+          done
           # the file manager is optional: a tiny placeholder tells setup to skip it
           for a in x86 x64; do
             if [ -s "fm-out/winshellfm_$a.exe" ]; then cp "fm-out/winshellfm_$a.exe" "setup-build/winshellfm_$a.exe"
