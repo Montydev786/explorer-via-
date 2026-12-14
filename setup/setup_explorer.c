@@ -33,8 +33,6 @@
 
 #define IDR_EXPLORER32   101
 #define IDR_EXPLORER64   102
-#define IDR_FM32         103      /* Files (WinShellFM) 32-bit, optional */
-#define IDR_FM64         104      /* Files (WinShellFM) 64-bit, optional */
 #define IDR_DLG32        105      /* Windows 10 style file dialog (comdlg32.dll) 32-bit, optional */
 #define IDR_DLG64        106      /* ... 64-bit */
 #define IDR_W32U32       107      /* win32u.dll with Windows 10 title bar buttons, 32-bit, optional */
@@ -58,7 +56,7 @@ struct target
 {
     WCHAR path[MAX_PATH];
     int   bits;                 /* 32 or 64: which build belongs here */
-    int   fm;                   /* 1: winshellfm.exe is installed next to it too */
+    int   fm;                   /* 1: one of the Windows folders (system32, syswow64, windir) */
 };
 
 static struct target g_targets[MAX_TARGETS];
@@ -302,7 +300,7 @@ struct component
     const WCHAR *label;         /* text of the check box */
     int   res32, res64;         /* embedded builds */
     BOOL  selected;
-    BOOL  create;               /* may be created where it does not exist yet (Files app) */
+    BOOL  create;               /* may be created where it does not exist yet */
     BOOL  need_sig;             /* must carry Wine's "builtin DLL" mark so it loads like the original */
     const WCHAR *sxs;           /* side-by-side folder name part in C:\windows\winsxs, NULL = no copy there */
 };
@@ -315,8 +313,6 @@ static struct component g_comp[] =
       IDR_DLG32,      IDR_DLG64,      TRUE,  FALSE, TRUE,  NULL },
     { L"win32u.dll",     L"Windows 10 title bar buttons (win32u.dll) - advanced",
       IDR_W32U32,     IDR_W32U64,     FALSE, FALSE, TRUE,  NULL },
-    { L"winshellfm.exe", L"Files app (WinShellFM), the alternative file manager",
-      IDR_FM32,       IDR_FM64,       TRUE,  TRUE,  FALSE, NULL },
     { L"comctl32.dll",   L"Common controls 6.0 (comctl32.dll, also in winsxs) - advanced",
       IDR_CCTL32,     IDR_CCTL64,     FALSE, FALSE, TRUE,  L"microsoft.windows.common-controls_6595b64144ccf1df_6." },
     { L"gdiplus.dll",    L"GDI+ (gdiplus.dll, also in winsxs) - advanced",
@@ -711,6 +707,29 @@ static int restore_path( const WCHAR *path, BOOL create )
     }
 }
 
+/* an older Setup may have installed winshellfm.exe (the removed Files app): take it away */
+static void remove_old_files_app(void)
+{
+    int l;
+
+    ensure_locations();
+    for (l = 0; l < g_nloc; l++)
+    {
+        WCHAR path[MAX_PATH], orig[MAX_PATH];
+
+        if (g_loc[l].windows != 1) continue;
+        wsprintfW( path, L"%s\\winshellfm.exe", g_loc[l].dir );
+        wsprintfW( orig, L"%s.orig", path );
+        if (file_exists( path ))
+        {
+            SetFileAttributesW( path, FILE_ATTRIBUTE_NORMAL );
+            if (DeleteFileW( path )) say( L"[ OK ] removed the old Files app: %s", path );
+            else say( L"[skip] could not remove %s (in use? restart the container first)", path );
+        }
+        if (file_exists( orig )) DeleteFileW( orig );
+    }
+}
+
 static int do_restore_files(void)
 {
     int c, l, failed = 0;
@@ -793,6 +812,7 @@ static int do_install(void)
     say( L"Prefix: %s system32. %d file(s) will be replaced.", g_wow64_prefix ? L"64-bit" : L"32-bit", g_njobs );
     say( L"x86_64-unix: the unix libraries (*.so) are never replaced; they must stay identical to your container's build." );
     failed = run_jobs();
+    remove_old_files_app();
     if (!failed) set_booting_flag( 0 );
     say( failed ? L"Finished with %d problem(s). See above." : L"Done. Restart the Winlator container now.", failed );
     return failed;
@@ -805,6 +825,7 @@ static int do_restore(void)
     say( L"=== Restore the original files ===" );
     if (!environment_ok()) return 1;
     failed = do_restore_files();
+    remove_old_files_app();
     say( failed ? L"Finished with %d problem(s)." : L"Done. Restart the Winlator container now.", failed );
     return failed;
 }
@@ -890,15 +911,13 @@ static HWND add_ctl( int page, const WCHAR *cls, const WCHAR *text, DWORD style,
 static void detect_text( WCHAR *out )
 {
     WCHAR ver[64];
-    DWORD s32 = 0, s64 = 0, f32 = 0, f64 = 0;
+    DWORD s32 = 0, s64 = 0;
 
     get_resource( IDR_EXPLORER32, &s32 );
     get_resource( IDR_EXPLORER64, &s64 );
-    get_resource( IDR_FM32, &f32 );
-    get_resource( IDR_FM64, &f64 );
     if (running_on_wine( ver, ARRAYSIZE(ver) ))
-        wsprintfW( out, L"Wine %s was detected.\r\nExplorer: 32-bit %lu KB, 64-bit %lu KB.   Files app: 32-bit %lu KB, 64-bit %lu KB.",
-                   ver, s32 / 1024, s64 / 1024, f32 / 1024, f64 / 1024 );
+        wsprintfW( out, L"Wine %s was detected.\r\nExplorer: 32-bit %lu KB, 64-bit %lu KB.",
+                   ver, s32 / 1024, s64 / 1024 );
     else
         lstrcpyW( out, L"Wine was NOT detected. Setup will refuse to change anything outside Wine." );
 }
@@ -1166,7 +1185,6 @@ static const WCHAR info_text[] =
     L"  \x2022  Replaces Wine's explorer.exe with the custom build: a Windows 10 style taskbar, Start panel, "
     L"desktop and a native File Explorer window (ribbon, navigation pane, details pane).\r\n"
     L"  \x2022  Keeps the original of every file once as explorer.exe.orig, so Restore can bring it back.\r\n"
-    L"  \x2022  Optionally installs the Files app (winshellfm.exe) as a second file manager.\r\n"
     L"  \x2022  Only runs inside Wine. It refuses to touch a real Windows installation.\r\n\r\n"
     L"Close programs that use the desktop first. Restart the container afterwards so the new explorer is loaded.";
 
@@ -1292,10 +1310,9 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show )
 
     lstrcpynW( low, cmdline ? cmdline : L"", ARRAYSIZE(low) );
     CharLowerBuffW( low, lstrlenW( low ) );
-    if (wcsstr( low, L"/nofm" )) g_comp[3].selected = FALSE;
     if (wcsstr( low, L"/nodlg" )) g_comp[1].selected = FALSE;
     if (wcsstr( low, L"/w32u" )) g_comp[2].selected = TRUE;
-    if (wcsstr( low, L"/sxs" )) { g_comp[4].selected = TRUE; g_comp[5].selected = TRUE; }
+    if (wcsstr( low, L"/sxs" )) { g_comp[3].selected = TRUE; g_comp[4].selected = TRUE; }
     if (wcsstr( low, L"/noretry" )) g_ask_retry = FALSE;
     if (wcsstr( low, L"/install" ) || wcsstr( low, L"/restore" ) || wcsstr( low, L"/reset" ))
     {
