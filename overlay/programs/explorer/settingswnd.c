@@ -387,9 +387,6 @@ static void build_apps(void)
     button( L"Add a built-in link...", ACT_LINK_ADD_BUILTIN, GLYPH_PIN );
     button( L"Add a program or file as a link...", ACT_LINK_ADD_FILE, GLYPH_RUN );
 
-    heading( L"File manager" );
-    toggle( L"Use the built-in File Explorer (ribbon window) instead of the Files app (WinShellFM)", &tb_cfg.builtin_fm );
-    note( L"On: folders open in the built-in File Explorer with ribbon, navigation pane and details pane. Off: they open in the Files app (winshellfm.exe) when it is installed; if it is missing or fails, the built-in window is used." );
 }
 
 static void build_desktop(void)
@@ -413,7 +410,7 @@ static void build_desktop(void)
 static void build_about(void)
 {
     heading( L"About" );
-    note( L"Custom Wine explorer: Windows 10 style taskbar, Start panel, desktop and settings. Files (WinShellFM) is the file manager." );
+    note( L"Custom Wine explorer: Windows 10 style taskbar, Start panel, desktop and settings. the file manager is built in." );
     if (tb_safe_mode)
         note( L"The last start did not finish, so glass, transparency, window colours, the custom Start button and auto-hide were switched off. You can turn them back on in the other pages." );
     heading( L"Reset" );

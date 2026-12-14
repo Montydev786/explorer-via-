@@ -210,7 +210,6 @@ void tb_settings_defaults(void)
     tb_cfg.date_format          = 0;
 
     tb_cfg.classic_start        = FALSE;
-    tb_cfg.builtin_fm           = TRUE;
 
     tb_cfg.sp_layout            = SP_LIST_LEFT;
     tb_cfg.sp_list_mode         = SP_VIEW_LIST;
@@ -343,7 +342,6 @@ void tb_settings_load(void)
     read_int( key, L"DateFormat",         &tb_cfg.date_format, 0, 4 );
 
     read_bool( key, L"ClassicStart",      &tb_cfg.classic_start );
-    read_bool( key, L"BuiltinFileManager",&tb_cfg.builtin_fm );
     read_int( key, L"SpLayout",           &tb_cfg.sp_layout, 0, 3 );
     read_int( key, L"SpListMode",         &tb_cfg.sp_list_mode, 0, 4 );
     read_int( key, L"SpPaneMode",         &tb_cfg.sp_pane_mode, 0, 3 );
@@ -517,7 +515,6 @@ void tb_settings_save(void)
     write_dword( key, L"DateFormat",         tb_cfg.date_format );
 
     write_dword( key, L"ClassicStart",       tb_cfg.classic_start );
-    write_dword( key, L"BuiltinFileManager", tb_cfg.builtin_fm );
     write_dword( key, L"SpLayout",           tb_cfg.sp_layout );
     write_dword( key, L"SpListMode",         tb_cfg.sp_list_mode );
     write_dword( key, L"SpPaneMode",         tb_cfg.sp_pane_mode );

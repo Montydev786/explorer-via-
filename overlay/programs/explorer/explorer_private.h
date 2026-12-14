@@ -121,7 +121,6 @@ struct tb_settings
     BOOL     classic_start;        /* use the old popup menu instead of the panel */
 
     /* file manager */
-    BOOL     builtin_fm;           /* TRUE: always use Wine's built-in File Explorer window */
 
     /* start panel layout */
     int      sp_layout;            /* SP_LIST_LEFT .. SP_LIST_RIGHT */
