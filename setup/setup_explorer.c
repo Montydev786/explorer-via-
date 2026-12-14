@@ -35,6 +35,14 @@
 #define IDR_EXPLORER64   102
 #define IDR_FM32         103      /* Files (WinShellFM) 32-bit, optional */
 #define IDR_FM64         104      /* Files (WinShellFM) 64-bit, optional */
+#define IDR_DLG32        105      /* Windows 10 style file dialog (comdlg32.dll) 32-bit, optional */
+#define IDR_DLG64        106      /* ... 64-bit */
+#define IDR_W32U32       107      /* win32u.dll with Windows 10 title bar buttons, 32-bit, optional */
+#define IDR_W32U64       108      /* ... 64-bit */
+#define IDR_CCTL32       109      /* comctl32.dll (also the side-by-side 6.0 copy in winsxs), optional */
+#define IDR_CCTL64       110
+#define IDR_GDIP32       111      /* gdiplus.dll (also the copy in winsxs), optional */
+#define IDR_GDIP64       112
 
 #define ID_INSTALL       201
 #define ID_RESTORE       202
@@ -59,7 +67,6 @@ static HWND  g_wnd, g_log;
 static WCHAR g_logfile[MAX_PATH];
 static BOOL  g_silent;
 static BOOL  g_wow64_prefix;
-static BOOL  g_install_fm = TRUE;      /* also install the Files (WinShellFM) app */
 static void  pump_messages(void);
 
 /* ------------------------------------------------------------------ */
@@ -286,98 +293,467 @@ static void collect_targets(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* replacing one file                                                   */
+/* components, locations and the replace engine                         */
 /* ------------------------------------------------------------------ */
+
+struct component
+{
+    const WCHAR *file;          /* file name inside every location */
+    const WCHAR *label;         /* text of the check box */
+    int   res32, res64;         /* embedded builds */
+    BOOL  selected;
+    BOOL  create;               /* may be created where it does not exist yet (Files app) */
+    BOOL  need_sig;             /* must carry Wine's "builtin DLL" mark so it loads like the original */
+    const WCHAR *sxs;           /* side-by-side folder name part in C:\windows\winsxs, NULL = no copy there */
+};
+
+static struct component g_comp[] =
+{
+    { L"explorer.exe",   L"Custom explorer: taskbar, Start panel, desktop and the File Explorer window",
+      IDR_EXPLORER32, IDR_EXPLORER64, TRUE,  FALSE, FALSE, NULL },
+    { L"comdlg32.dll",   L"Windows 10 style Open / Save dialog (comdlg32.dll)",
+      IDR_DLG32,      IDR_DLG64,      TRUE,  FALSE, TRUE,  NULL },
+    { L"win32u.dll",     L"Windows 10 title bar buttons (win32u.dll) - advanced",
+      IDR_W32U32,     IDR_W32U64,     FALSE, FALSE, TRUE,  NULL },
+    { L"winshellfm.exe", L"Files app (WinShellFM), the alternative file manager",
+      IDR_FM32,       IDR_FM64,       TRUE,  TRUE,  FALSE, NULL },
+    { L"comctl32.dll",   L"Common controls 6.0 (comctl32.dll, also in winsxs) - advanced",
+      IDR_CCTL32,     IDR_CCTL64,     FALSE, FALSE, TRUE,  L"microsoft.windows.common-controls_6595b64144ccf1df_6." },
+    { L"gdiplus.dll",    L"GDI+ (gdiplus.dll, also in winsxs) - advanced",
+      IDR_GDIP32,     IDR_GDIP64,     FALSE, FALSE, TRUE,  L"microsoft.windows.gdiplus_6595b64144ccf1df" },
+};
+#define N_COMP ((int)(sizeof(g_comp) / sizeof(g_comp[0])))
+
+struct location
+{
+    WCHAR dir[MAX_PATH];
+    int   bits;                 /* 32 / 64 */
+    int   windows;              /* 1: a folder of the Windows prefix (system32, syswow64, ...) */
+    BOOL  selected;
+    WCHAR label[MAX_PATH + 24];
+};
+
+#define MAX_LOC 16
+static struct location g_loc[MAX_LOC];
+static int  g_nloc;
+static BOOL g_ask_retry = TRUE;
+
+static BOOL files_equal_mem( const WCHAR *path, const BYTE *data, DWORD size )
+{
+    HANDLE f = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
+    BYTE *buf;
+    DWORD got = 0, total = 0, sz;
+    BOOL same = FALSE;
+
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    sz = GetFileSize( f, NULL );
+    if (sz != size || !(buf = HeapAlloc( GetProcessHeap(), 0, size ? size : 1 ))) { CloseHandle( f ); return FALSE; }
+    while (total < size && ReadFile( f, buf + total, size - total, &got, NULL ) && got) total += got;
+    same = total == size && !memcmp( buf, data, size );
+    HeapFree( GetProcessHeap(), 0, buf );
+    CloseHandle( f );
+    return same;
+}
+
+static BOOL files_equal( const WCHAR *a, const WCHAR *b )
+{
+    HANDLE f = CreateFileW( a, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
+    BYTE *buf;
+    DWORD size, got = 0, total = 0;
+    BOOL same = FALSE;
+
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    size = GetFileSize( f, NULL );
+    if (size == INVALID_FILE_SIZE || !(buf = HeapAlloc( GetProcessHeap(), 0, size ? size : 1 ))) { CloseHandle( f ); return FALSE; }
+    while (total < size && ReadFile( f, buf + total, size - total, &got, NULL ) && got) total += got;
+    CloseHandle( f );
+    same = total == size && files_equal_mem( b, buf, size );
+    HeapFree( GetProcessHeap(), 0, buf );
+    return same;
+}
 
 static BOOL write_new_file( const WCHAR *path, const BYTE *data, DWORD size )
 {
-    HANDLE f = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+    HANDLE f;
     DWORD written = 0;
     BOOL ok;
 
+    SetFileAttributesW( path, FILE_ATTRIBUTE_NORMAL );
+    f = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
     if (f == INVALID_HANDLE_VALUE) return FALSE;
     ok = WriteFile( f, data, size, &written, NULL ) && written == size;
     FlushFileBuffers( f );
     CloseHandle( f );
-    return ok && file_size( path ) == size;
+    return ok && files_equal_mem( path, data, size );
 }
 
-/* stage next to the target, then rename over it; direct overwrite as a fallback */
-static BOOL swap_in( const WCHAR *target, const WCHAR *staged )
+/* force: drop the read-only flag, rename over, else move the old file aside, else copy over */
+static BOOL force_swap( const WCHAR *target, const WCHAR *staged )
 {
+    WCHAR aside[MAX_PATH];
+
+    SetFileAttributesW( target, FILE_ATTRIBUTE_NORMAL );
     if (MoveFileExW( staged, target, MOVEFILE_REPLACE_EXISTING )) return TRUE;
-    if (CopyFileW( staged, target, FALSE ))
+
+    wsprintfW( aside, L"%s.old", target );
+    DeleteFileW( aside );
+    if (file_exists( target ) && MoveFileExW( target, aside, MOVEFILE_REPLACE_EXISTING ))
     {
-        DeleteFileW( staged );
-        return TRUE;
+        if (MoveFileExW( staged, target, MOVEFILE_REPLACE_EXISTING )) { DeleteFileW( aside ); return TRUE; }
+        MoveFileExW( aside, target, MOVEFILE_REPLACE_EXISTING );             /* put the original back */
     }
+    if (CopyFileW( staged, target, FALSE )) { DeleteFileW( staged ); return TRUE; }
     return FALSE;
 }
 
-static BOOL install_one( const struct target *t, const BYTE *data, DWORD size )
+/* a build made by Wine's own tools carries this mark in its DOS stub; without it the loader would
+ * treat the file as a native Windows DLL instead of a builtin one */
+static BOOL has_builtin_sig( const BYTE *data, DWORD size )
 {
-    WCHAR dir[MAX_PATH], orig[MAX_PATH], staged[MAX_PATH];
-    WCHAR *slash;
+    static const char sig[] = "Wine builtin DLL";
+    DWORD i, lim = size < 0x200 ? size : 0x200;
 
-    lstrcpynW( dir, t->path, MAX_PATH );
-    if ((slash = wcsrchr( dir, '\\' ))) *slash = 0;
-    if (!dir_exists( dir ))
-    {
-        say( L"[skip] folder does not exist: %s", dir );
-        return TRUE;
-    }
+    for (i = 0; i + sizeof(sig) - 1 <= lim; i++)
+        if (!memcmp( data + i, sig, sizeof(sig) - 1 )) return TRUE;
+    return FALSE;
+}
 
-    wsprintfW( orig, L"%s.orig", t->path );
-    wsprintfW( staged, L"%s.new", t->path );
+static void location_label( struct location *l )
+{
+    wsprintfW( l->label, L"%s  (%d-bit)", l->dir, l->bits );
+}
 
-    if (file_exists( t->path ) && !file_exists( orig ))
-    {
-        if (!CopyFileW( t->path, orig, TRUE ))
+/* the folders of C:\\windows\\winsxs that belong to a component: "<arch>_<assembly name>_<token>_<version>_none_<hash>" */
+static int sxs_arch( const WCHAR *name )
+{
+    if (!_wcsnicmp( name, L"amd64_", 6 )) return 64;
+    if (!_wcsnicmp( name, L"x86_", 4 ) || !_wcsnicmp( name, L"wow64_", 6 )) return 32;
+    return 0;
+}
+
+static BOOL name_has( const WCHAR *name, const WCHAR *part )
+{
+    WCHAR low[MAX_PATH], p[MAX_PATH];
+
+    lstrcpynW( low, name, MAX_PATH ); CharLowerBuffW( low, lstrlenW( low ) );
+    lstrcpynW( p, part, MAX_PATH );   CharLowerBuffW( p, lstrlenW( p ) );
+    return wcsstr( low, p ) != NULL;
+}
+
+static void add_location( const WCHAR *dir, int bits, int windows )
+{
+    int i;
+
+    for (i = 0; i < g_nloc; i++)
+        if (!lstrcmpiW( g_loc[i].dir, dir ))
         {
-            say( L"[FAIL] could not back up %s - NOT touching it", t->path );
-            return FALSE;
+            if (windows) g_loc[i].windows = 1;
+            return;
+        }
+    if (g_nloc >= MAX_LOC) return;
+    lstrcpynW( g_loc[g_nloc].dir, dir, MAX_PATH );
+    g_loc[g_nloc].bits = bits;
+    g_loc[g_nloc].windows = windows;
+    g_loc[g_nloc].selected = TRUE;
+    location_label( &g_loc[g_nloc] );
+    g_nloc++;
+}
+
+/* system32, syswow64, Z:\opt\wine\lib\wine\i386-windows, ...\x86_64-windows, found from where explorer.exe lives */
+static void ensure_locations(void)
+{
+    int i;
+
+    if (g_nloc) return;
+    collect_targets();
+    for (i = 0; i < g_ntargets; i++)
+    {
+        WCHAR dir[MAX_PATH], *slash;
+
+        lstrcpynW( dir, g_targets[i].path, MAX_PATH );
+        if ((slash = wcsrchr( dir, '\\' ))) *slash = 0;
+        add_location( dir, g_targets[i].bits, g_targets[i].fm );
+    }
+    {
+        WCHAR windir[MAX_PATH], sxs[MAX_PATH];
+
+        GetWindowsDirectoryW( windir, MAX_PATH );
+        wsprintfW( sxs, L"%s\\winsxs", windir );
+        if (dir_exists( sxs ) && g_nloc < MAX_LOC)
+        {
+            lstrcpyW( g_loc[g_nloc].dir, sxs );
+            g_loc[g_nloc].bits = 0;
+            g_loc[g_nloc].windows = 2;                 /* side-by-side folders: both architectures */
+            g_loc[g_nloc].selected = TRUE;
+            wsprintfW( g_loc[g_nloc].label, L"%s  (side-by-side copies of comctl32 6.0 and gdiplus)", sxs );
+            g_nloc++;
         }
     }
-    if (!write_new_file( staged, data, size ))
-    {
-        say( L"[FAIL] could not write %s", staged );
-        DeleteFileW( staged );
-        return FALSE;
-    }
-    if (!swap_in( t->path, staged ) || file_size( t->path ) != size)
-    {
-        say( L"[FAIL] could not replace %s (close the running desktop and try again)", t->path );
-        DeleteFileW( staged );
-        return FALSE;
-    }
-    say( L"[ OK ] %s  (%d-bit, %lu bytes)", t->path, t->bits, size );
-    return TRUE;
 }
 
-static BOOL restore_one( const struct target *t )
+/* 1: retry, 0: skip this file, -1: stop and undo */
+static int ask_retry( const WCHAR *path, const WCHAR *why, int attempt )
+{
+    WCHAR msg[1100];
+    int r;
+
+    say( L"[FAIL] %s - %s", path, why );
+    if (g_silent || !g_wnd || !g_ask_retry)
+    {
+        if (attempt < 2) { Sleep( 400 ); return 1; }       /* a couple of quiet retries */
+        return 0;
+    }
+    wsprintfW( msg, L"Setup could not replace this file:\n\n%s\n\n%s\n\nRetry: try again.\nIgnore: leave this file as it is.\nAbort: stop and put everything back.",
+               path, why );
+    r = MessageBoxW( g_wnd, msg, L"Custom Explorer Setup", MB_ABORTRETRYIGNORE | MB_ICONWARNING );
+    return r == IDRETRY ? 1 : (r == IDIGNORE ? 0 : -1);
+}
+
+#define MAX_JOBS 64
+struct job
+{
+    WCHAR path[MAX_PATH], orig[MAX_PATH], staged[MAX_PATH];
+    const BYTE *data;
+    DWORD size;
+    int   bits;
+    BOOL  existed, staged_ok, swapped, skipped;
+};
+static struct job g_jobs[MAX_JOBS];
+static int g_njobs;
+
+static void add_job( const WCHAR *path, int bits, const BYTE *data, DWORD size, BOOL create )
+{
+    struct job *j;
+    int i;
+
+    if (g_njobs >= MAX_JOBS) return;
+    for (i = 0; i < g_njobs; i++) if (!lstrcmpiW( g_jobs[i].path, path )) return;
+    j = &g_jobs[g_njobs];
+    memset( j, 0, sizeof(*j) );
+    lstrcpynW( j->path, path, MAX_PATH );
+    j->existed = file_exists( path );
+    if (!j->existed && !create) return;                      /* only replace what is really there */
+    wsprintfW( j->orig, L"%s.orig", path );
+    wsprintfW( j->staged, L"%s.new", path );
+    j->data = data;
+    j->size = size;
+    j->bits = bits;
+    g_njobs++;
+}
+
+static void plan_jobs(void)
+{
+    int c, l;
+
+    g_njobs = 0;
+    ensure_locations();
+    for (c = 0; c < N_COMP; c++)
+    {
+        DWORD s32 = 0, s64 = 0;
+        const BYTE *d32, *d64;
+        BOOL ok32, ok64;
+
+        if (!g_comp[c].selected) continue;
+        d32 = get_resource( g_comp[c].res32, &s32 );
+        d64 = get_resource( g_comp[c].res64, &s64 );
+        ok32 = check_pe( d32, s32, IMAGE_FILE_MACHINE_I386 );
+        ok64 = check_pe( d64, s64, IMAGE_FILE_MACHINE_AMD64 );
+        if (ok32 && g_comp[c].need_sig && !has_builtin_sig( d32, s32 )) { say( L"[STOP] %s (32-bit) is not a Wine builtin build - not used.", g_comp[c].file ); ok32 = FALSE; }
+        if (ok64 && g_comp[c].need_sig && !has_builtin_sig( d64, s64 )) { say( L"[STOP] %s (64-bit) is not a Wine builtin build - not used.", g_comp[c].file ); ok64 = FALSE; }
+        if (!ok32 && !ok64) { say( L"[skip] this setup does not contain %s.", g_comp[c].file ); continue; }
+
+        for (l = 0; l < g_nloc; l++)
+        {
+            if (!g_loc[l].selected) continue;
+            if (g_loc[l].windows == 2)                       /* winsxs: look into the matching assembly folders */
+            {
+                WIN32_FIND_DATAW fd;
+                WCHAR pat[MAX_PATH];
+                HANDLE h;
+
+                if (!g_comp[c].sxs) continue;
+                wsprintfW( pat, L"%s\\*", g_loc[l].dir );
+                if ((h = FindFirstFileW( pat, &fd )) == INVALID_HANDLE_VALUE) continue;
+                do
+                {
+                    int bits;
+                    WCHAR path[MAX_PATH];
+
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !name_has( fd.cFileName, g_comp[c].sxs )) continue;
+                    if (!(bits = sxs_arch( fd.cFileName ))) continue;
+                    if (bits == 64 ? !ok64 : !ok32) continue;
+                    if (lstrlenW( g_loc[l].dir ) + lstrlenW( fd.cFileName ) + lstrlenW( g_comp[c].file ) + 3 >= MAX_PATH) continue;
+                    wsprintfW( path, L"%s\\%s\\%s", g_loc[l].dir, fd.cFileName, g_comp[c].file );
+                    add_job( path, bits, bits == 64 ? d64 : d32, bits == 64 ? s64 : s32, g_comp[c].create );
+                }
+                while (FindNextFileW( h, &fd ));
+                FindClose( h );
+                continue;
+            }
+            {
+                BOOL is64 = g_loc[l].bits == 64;
+                WCHAR path[MAX_PATH];
+
+                if (is64 ? !ok64 : !ok32) continue;
+                if (g_comp[c].create && !g_loc[l].windows) continue;
+                wsprintfW( path, L"%s\\%s", g_loc[l].dir, g_comp[c].file );
+                add_job( path, g_loc[l].bits, is64 ? d64 : d32, is64 ? s64 : s32, g_comp[c].create );
+            }
+        }
+    }
+}
+
+static void rollback_jobs(void)
+{
+    int i;
+
+    for (i = g_njobs - 1; i >= 0; i--)
+    {
+        struct job *j = &g_jobs[i];
+
+        if (j->staged_ok && !j->swapped) DeleteFileW( j->staged );
+        if (!j->swapped) continue;
+        if (j->existed && file_exists( j->orig ) && force_swap( j->path, (CopyFileW( j->orig, j->staged, FALSE ), j->staged) ))
+            say( L"[undo] %s", j->path );
+        else if (!j->existed && DeleteFileW( j->path ))
+            say( L"[undo] removed %s", j->path );
+    }
+}
+
+/* 1. back up + stage + verify every file, 2. swap them in one after the other and verify again;
+ * a failure can be retried, skipped or undone completely */
+static int run_jobs(void)
+{
+    int i, failed = 0;
+
+    for (i = 0; i < g_njobs; i++)
+    {
+        struct job *j = &g_jobs[i];
+        int attempt = 0, r;
+
+        for (;;)
+        {
+            WCHAR dir[MAX_PATH], *slash;
+
+            lstrcpynW( dir, j->path, MAX_PATH );
+            if ((slash = wcsrchr( dir, '\\' ))) *slash = 0;
+            if (!dir_exists( dir )) { j->skipped = TRUE; break; }
+            if (j->existed && !file_exists( j->orig ) && !CopyFileW( j->path, j->orig, TRUE ))
+                r = ask_retry( j->path, L"The original could not be saved as .orig first, so it is left alone.", attempt++ );
+            else if (!write_new_file( j->staged, j->data, j->size ))
+                r = ask_retry( j->path, L"The new file could not be written next to it or did not verify.", attempt++ );
+            else { j->staged_ok = TRUE; break; }
+            DeleteFileW( j->staged );
+            if (r == 1) continue;
+            if (r < 0) { rollback_jobs(); say( L"Aborted. Nothing was changed." ); return g_njobs; }
+            j->skipped = TRUE; failed++;
+            break;
+        }
+    }
+
+    for (i = 0; i < g_njobs; i++)
+    {
+        struct job *j = &g_jobs[i];
+        int attempt = 0;
+
+        if (j->skipped || !j->staged_ok) continue;
+        for (;;)
+        {
+            int r;
+
+            if (force_swap( j->path, j->staged ) && files_equal_mem( j->path, j->data, j->size ))
+            {
+                j->swapped = TRUE;
+                say( L"[ OK ] %s  (%d-bit, %lu bytes, verified)", j->path, j->bits, j->size );
+                break;
+            }
+            r = ask_retry( j->path, L"The file could not be replaced, or what was written is not identical to the new file.", attempt++ );
+            if (r == 1) { if (!file_exists( j->staged )) write_new_file( j->staged, j->data, j->size ); continue; }
+            DeleteFileW( j->staged );
+            if (r < 0) { rollback_jobs(); say( L"Aborted. The files already replaced were put back." ); return g_njobs; }
+            failed++;
+            break;
+        }
+    }
+    return failed;
+}
+
+static int restore_path( const WCHAR *path, BOOL create )
 {
     WCHAR orig[MAX_PATH], staged[MAX_PATH];
+    int attempt = 0, failed = 0;
 
-    wsprintfW( orig, L"%s.orig", t->path );
-    wsprintfW( staged, L"%s.new", t->path );
+    wsprintfW( orig, L"%s.orig", path );
+    wsprintfW( staged, L"%s.new", path );
     if (!file_exists( orig ))
     {
-        say( L"[skip] no backup for %s", t->path );
-        return TRUE;
+        if (create && file_exists( path ))
+        {
+            if (DeleteFileW( path )) say( L"[ OK ] removed %s", path );
+            else say( L"[skip] could not remove %s (in use? restart the container first)", path );
+        }
+        return 0;
     }
-    if (!CopyFileW( orig, staged, FALSE ) || !swap_in( t->path, staged ))
+    for (;;)
     {
-        say( L"[FAIL] could not restore %s", t->path );
+        int r;
+
+        if (CopyFileW( orig, staged, FALSE ) && force_swap( path, staged ) && files_equal( path, orig ))
+        {
+            say( L"[ OK ] restored %s  (verified)", path );
+            return 0;
+        }
         DeleteFileW( staged );
-        return FALSE;
+        r = ask_retry( path, L"The original could not be put back.", attempt++ );
+        if (r == 1) continue;
+        failed++;
+        return r < 0 ? -1000 : failed;
     }
-    say( L"[ OK ] restored %s", t->path );
-    return TRUE;
 }
 
-/* ------------------------------------------------------------------ */
-/* actions                                                              */
-/* ------------------------------------------------------------------ */
+static int do_restore_files(void)
+{
+    int c, l, failed = 0;
+
+    ensure_locations();
+    for (c = 0; c < N_COMP; c++)
+    {
+        if (!g_comp[c].selected) continue;
+        for (l = 0; l < g_nloc; l++)
+        {
+            WCHAR path[MAX_PATH];
+            int r;
+
+            if (!g_loc[l].selected) continue;
+            if (g_loc[l].windows == 2)
+            {
+                WIN32_FIND_DATAW fd;
+                HANDLE h;
+
+                if (!g_comp[c].sxs) continue;
+                wsprintfW( path, L"%s\\*", g_loc[l].dir );
+                if ((h = FindFirstFileW( path, &fd )) == INVALID_HANDLE_VALUE) continue;
+                do
+                {
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !name_has( fd.cFileName, g_comp[c].sxs )) continue;
+                    if (lstrlenW( g_loc[l].dir ) + lstrlenW( fd.cFileName ) + lstrlenW( g_comp[c].file ) + 3 >= MAX_PATH) continue;
+                    wsprintfW( path, L"%s\\%s\\%s", g_loc[l].dir, fd.cFileName, g_comp[c].file );
+                    r = restore_path( path, FALSE );
+                    if (r == -1000) { FindClose( h ); return failed + 1; }
+                    failed += r;
+                }
+                while (FindNextFileW( h, &fd ));
+                FindClose( h );
+                continue;
+            }
+            wsprintfW( path, L"%s\\%s", g_loc[l].dir, g_comp[c].file );
+            r = restore_path( path, g_comp[c].create );
+            if (r == -1000) return failed + 1;
+            failed += r;
+        }
+    }
+    return failed;
+}
 
 static void set_booting_flag( DWORD value )
 {
@@ -387,83 +763,6 @@ static void set_booting_flag( DWORD value )
     RegSetValueExW( key, L"Booting", 0, REG_DWORD, (const BYTE *)&value, sizeof(value) );
     RegCloseKey( key );
 }
-
-
-/* ------------------------------------------------------------------ */
-/* Files (WinShellFM): the file manager window used by explorer.exe     */
-/* ------------------------------------------------------------------ */
-
-static void fm_path_for( const struct target *t, WCHAR *out )
-{
-    WCHAR *slash;
-
-    lstrcpynW( out, t->path, MAX_PATH );
-    if ((slash = wcsrchr( out, '\\' ))) *slash = 0;
-    lstrcatW( out, L"\\winshellfm.exe" );
-}
-
-static int install_filemanager(void)
-{
-    DWORD s32 = 0, s64 = 0;
-    const BYTE *f32 = get_resource( IDR_FM32, &s32 );
-    const BYTE *f64 = get_resource( IDR_FM64, &s64 );
-    BOOL ok32 = check_pe( f32, s32, IMAGE_FILE_MACHINE_I386 );
-    BOOL ok64 = check_pe( f64, s64, IMAGE_FILE_MACHINE_AMD64 );
-    int i, failed = 0;
-
-    if (!g_install_fm)
-    {
-        say( L"[skip] the Files (winshellfm.exe) app was not selected." );
-        return 0;
-    }
-    if (!ok32 && !ok64)
-    {
-        say( L"[skip] this setup does not contain Files (winshellfm.exe): explorer keeps its built-in file manager window." );
-        return 0;
-    }
-    say( L"--- Files (winshellfm.exe), the file manager window ---" );
-    for (i = 0; i < g_ntargets; i++)
-    {
-        WCHAR dest[MAX_PATH], staged[MAX_PATH];
-        const BYTE *data = g_targets[i].bits == 64 ? f64 : f32;
-        DWORD size = g_targets[i].bits == 64 ? s64 : s32;
-
-        if (!g_targets[i].fm) continue;
-        if (g_targets[i].bits == 64 ? !ok64 : !ok32)
-        {
-            say( L"[skip] no %d-bit Files build embedded for %s", g_targets[i].bits, g_targets[i].path );
-            continue;
-        }
-        fm_path_for( &g_targets[i], dest );
-        wsprintfW( staged, L"%s.new", dest );
-        if (!write_new_file( staged, data, size ) || !swap_in( dest, staged ) || file_size( dest ) != size)
-        {
-            say( L"[FAIL] could not write %s", dest );
-            DeleteFileW( staged );
-            failed++;
-            continue;
-        }
-        say( L"[ OK ] %s  (%d-bit, %lu bytes)", dest, g_targets[i].bits, size );
-    }
-    return failed;
-}
-
-static void remove_filemanager(void)
-{
-    int i;
-
-    for (i = 0; i < g_ntargets; i++)
-    {
-        WCHAR dest[MAX_PATH];
-
-        if (!g_targets[i].fm) continue;
-        fm_path_for( &g_targets[i], dest );
-        if (!file_exists( dest )) continue;
-        if (DeleteFileW( dest )) say( L"[ OK ] removed %s", dest );
-        else say( L"[skip] could not remove %s (in use? restart the container first)", dest );
-    }
-}
-
 static BOOL environment_ok(void)
 {
     WCHAR ver[64];
@@ -479,32 +778,21 @@ static BOOL environment_ok(void)
 
 static int do_install(void)
 {
-    DWORD size32, size64;
-    const BYTE *exe32 = get_resource( IDR_EXPLORER32, &size32 );
-    const BYTE *exe64 = get_resource( IDR_EXPLORER64, &size64 );
-    int i, failed = 0;
+    int failed;
 
     say( L"=== Install custom explorer ===" );
-    say( L"The native File Explorer (ribbon window) is part of explorer.exe." );
     if (!environment_ok()) return 1;
-
-    if (!check_pe( exe32, size32, IMAGE_FILE_MACHINE_I386 ) ||
-        !check_pe( exe64, size64, IMAGE_FILE_MACHINE_AMD64 ))
+    ensure_locations();
+    plan_jobs();
+    if (!g_njobs)
     {
-        say( L"[STOP] The embedded explorer files are missing or not valid 32/64-bit programs." );
+        say( L"[STOP] Nothing to install: no selected file exists in the selected folders." );
         say( L"       Nothing was changed." );
         return 1;
     }
-
-    collect_targets();
-    say( L"Prefix: %s system32. %d file(s) to replace.", g_wow64_prefix ? L"64-bit" : L"32-bit", g_ntargets );
-
-    for (i = 0; i < g_ntargets; i++)
-        if (!install_one( &g_targets[i], g_targets[i].bits == 64 ? exe64 : exe32,
-                          g_targets[i].bits == 64 ? size64 : size32 ))
-            failed++;
-
-    failed += install_filemanager();
+    say( L"Prefix: %s system32. %d file(s) will be replaced.", g_wow64_prefix ? L"64-bit" : L"32-bit", g_njobs );
+    say( L"x86_64-unix: the unix libraries (*.so) are never replaced; they must stay identical to your container's build." );
+    failed = run_jobs();
     if (!failed) set_booting_flag( 0 );
     say( failed ? L"Finished with %d problem(s). See above." : L"Done. Restart the Winlator container now.", failed );
     return failed;
@@ -512,14 +800,11 @@ static int do_install(void)
 
 static int do_restore(void)
 {
-    int i, failed = 0;
+    int failed;
 
-    say( L"=== Restore original explorer ===" );
+    say( L"=== Restore the original files ===" );
     if (!environment_ok()) return 1;
-    collect_targets();
-    for (i = 0; i < g_ntargets; i++)
-        if (!restore_one( &g_targets[i] )) failed++;
-    remove_filemanager();
+    failed = do_restore_files();
     say( failed ? L"Finished with %d problem(s)." : L"Done. Restart the Winlator container now.", failed );
     return failed;
 }
@@ -547,6 +832,8 @@ static int do_reset(void)
 #define ID_TASK2    312
 #define ID_TASK3    313
 #define ID_OPT_FM   314
+#define ID_OPT_DLG  317
+#define ID_OPT_W32U 318
 #define ID_ACCEPT   315
 #define ID_PROGRESS 316
 #define WM_RUN_TASK (WM_APP + 1)
@@ -557,14 +844,18 @@ static int do_reset(void)
 #define BANNER_W     176
 #define HEADER_H     64
 
-enum { PG_WELCOME, PG_INFO, PG_TASK, PG_READY, PG_INSTALL, PG_FINISH, PG_COUNT };
+enum { PG_WELCOME, PG_INFO, PG_TASK, PG_ITEMS, PG_READY, PG_INSTALL, PG_FINISH, PG_COUNT };
 enum { TASK_INSTALL, TASK_RESTORE, TASK_RESET };
 
-#define MAX_PCTL 8
+#define MAX_PCTL 24
+#define ID_ITEM_COMP    400      /* + component index */
+#define ID_ITEM_LOC     420      /* + location index */
+#define ID_ITEM_RETRY   450
 static HWND g_pctl[PG_COUNT][MAX_PCTL];
 static int  g_pn[PG_COUNT];
 static HWND g_bBack, g_bNext, g_bCancel, g_progress, g_status;
-static HWND g_info_text, g_ready_text, g_finish_title, g_finish_text, g_accept, g_opt_fm, g_welcome_info;
+static HWND g_info_text, g_ready_text, g_finish_title, g_finish_text, g_accept, g_welcome_info;
+static HWND g_chk_comp[8], g_chk_loc[MAX_LOC], g_chk_retry;
 static HFONT g_font, g_font_bold, g_font_title, g_font_big;
 static HBRUSH g_white;
 static int  g_page, g_task = TASK_INSTALL, g_result = 0, g_running;
@@ -628,23 +919,87 @@ static void set_buttons( void )
 
 static void prepare_ready_page( void )
 {
-    WCHAR t[700];
+    WCHAR t[1800], list[900] = L"";
+    int c, l, n = 0;
 
-    collect_targets();
+    ensure_locations();
+    for (c = 0; c < N_COMP; c++)
+        if (g_comp[c].selected) { lstrcatW( list, L"   \x2022  " ); lstrcatW( list, g_comp[c].file ); lstrcatW( list, L"\r\n" ); }
+    for (l = 0; l < g_nloc; l++) if (g_loc[l].selected) n++;
+
     if (g_task == TASK_INSTALL)
-        wsprintfW( t, L"Setup is ready to install the custom explorer.\r\n\r\n"
-                      L"   \x2022  explorer.exe will be replaced in %d place(s) (%d-bit prefix).\r\n"
-                      L"   \x2022  Every original is saved once as explorer.exe.orig.\r\n"
-                      L"   \x2022  The Files app (winshellfm.exe) will %s be installed.\r\n\r\n"
-                      L"Click Install to continue, or Back to change your choices.",
-                   g_ntargets, g_wow64_prefix ? 64 : 32, g_install_fm ? L"also" : L"not" );
+        wsprintfW( t, L"Setup is ready to install.\r\n\r\nFiles:\r\n%s\r\n%d folder(s) selected. The original of every file is saved once as <name>.orig,\r\n"
+                      L"each new file is written, read back and compared before it is used. If one cannot be replaced you can\r\n"
+                      L"retry, skip it, or undo everything. The unix libraries (x86_64-unix) are never touched.\r\n\r\n"
+                      L"Click Install to continue, or Back to change your choices.", list, n );
     else if (g_task == TASK_RESTORE)
-        wsprintfW( t, L"Setup will put the original explorer.exe back in %d place(s) and remove the Files app.\r\n\r\n"
-                      L"Click Restore to continue, or Back to change your choices.", g_ntargets );
+        wsprintfW( t, L"Setup will put the original files back (from the .orig copies):\r\n%s\r\n%d folder(s) selected.\r\n\r\n"
+                      L"Click Restore to continue, or Back to change your choices.", list, n );
     else
         lstrcpyW( t, L"Setup will delete the saved taskbar, Start panel, pins and tiles settings.\r\n"
                      L"Defaults are used at the next start.\r\n\r\nClick Reset to continue, or Back to change your choices." );
     SetWindowTextW( g_ready_text, t );
+}
+
+/* the "Choose what to change" page is made when it is shown, because the folders depend on the prefix */
+static void build_items_page( void )
+{
+    int i, y0 = HEADER_H + 14, y, cw = WIN_W;
+    HWND h;
+
+    for (i = 0; i < g_pn[PG_ITEMS]; i++) DestroyWindow( g_pctl[PG_ITEMS][i] );
+    g_pn[PG_ITEMS] = 0;
+    ensure_locations();
+
+    h = add_ctl( PG_ITEMS, L"STATIC", g_task == TASK_RESTORE ? L"Restore these files:" : L"Install / replace these files:", SS_LEFT | WS_VISIBLE, 24, y0 - 4, 280, 18, 0 );
+    SendMessageW( h, WM_SETFONT, (WPARAM)g_font_bold, TRUE );
+    for (i = 0; i < N_COMP && i < 8; i++)
+    {
+        g_chk_comp[i] = add_ctl( PG_ITEMS, L"BUTTON", g_comp[i].label, BS_AUTOCHECKBOX | BS_MULTILINE | WS_TABSTOP | WS_VISIBLE,
+                                 24, y0 + 20 + i * 38, 290, 36, ID_ITEM_COMP + i );
+        SendMessageW( g_chk_comp[i], BM_SETCHECK, g_comp[i].selected ? BST_CHECKED : BST_UNCHECKED, 0 );
+    }
+    h = add_ctl( PG_ITEMS, L"STATIC", L"In these folders:", SS_LEFT | WS_VISIBLE, 330, y0 - 4, 260, 18, 0 );
+    SendMessageW( h, WM_SETFONT, (WPARAM)g_font_bold, TRUE );
+    y = y0 + 20;
+    for (i = 0; i < g_nloc && i < MAX_LOC; i++)
+    {
+        g_chk_loc[i] = add_ctl( PG_ITEMS, L"BUTTON", g_loc[i].label, BS_AUTOCHECKBOX | BS_MULTILINE | WS_TABSTOP | WS_VISIBLE,
+                                330, y, 266, 34, ID_ITEM_LOC + i );
+        SendMessageW( g_chk_loc[i], BM_SETCHECK, g_loc[i].selected ? BST_CHECKED : BST_UNCHECKED, 0 );
+        y += 36;
+        if (y > WIN_H - BTN_BAR_H - 100) break;
+    }
+    h = add_ctl( PG_ITEMS, L"STATIC", L"x86_64-unix (the .so libraries) is not listed on purpose: those files must match "
+                                       L"your container's own build, so Setup never replaces them.", SS_LEFT | WS_VISIBLE, 330, y + 2, 266, 54, 0 );
+    (void)h;
+    g_chk_retry = add_ctl( PG_ITEMS, L"BUTTON", L"Ask me to retry when a file cannot be replaced", BS_AUTOCHECKBOX | WS_TABSTOP | WS_VISIBLE,
+                           24, WIN_H - BTN_BAR_H - 34, cw - 48, 22, ID_ITEM_RETRY );
+    SendMessageW( g_chk_retry, BM_SETCHECK, g_ask_retry ? BST_CHECKED : BST_UNCHECKED, 0 );
+}
+
+static BOOL read_items_page( void )
+{
+    int i, comps = 0, locs = 0;
+
+    for (i = 0; i < N_COMP && i < 8; i++)
+    {
+        g_comp[i].selected = SendMessageW( g_chk_comp[i], BM_GETCHECK, 0, 0 ) == BST_CHECKED;
+        comps += g_comp[i].selected;
+    }
+    for (i = 0; i < g_nloc && i < MAX_LOC; i++)
+    {
+        if (!g_chk_loc[i]) continue;
+        g_loc[i].selected = SendMessageW( g_chk_loc[i], BM_GETCHECK, 0, 0 ) == BST_CHECKED;
+        locs += g_loc[i].selected;
+    }
+    g_ask_retry = SendMessageW( g_chk_retry, BM_GETCHECK, 0, 0 ) == BST_CHECKED;
+    if (!comps || !locs)
+    {
+        MessageBoxW( g_wnd, L"Tick at least one file and one folder.", L"Custom Explorer Setup", MB_OK | MB_ICONINFORMATION );
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static void show_page( int page )
@@ -654,6 +1009,7 @@ static void show_page( int page )
     g_page = page;
     for (p = 0; p < PG_COUNT; p++)
         for (i = 0; i < g_pn[p]; i++) ShowWindow( g_pctl[p][i], p == page ? SW_SHOW : SW_HIDE );
+    if (page == PG_ITEMS) { build_items_page(); for (i = 0; i < g_pn[PG_ITEMS]; i++) ShowWindow( g_pctl[PG_ITEMS][i], SW_SHOW ); }
     if (page == PG_READY) prepare_ready_page();
     if (page == PG_INSTALL) { g_prog = 0; SendMessageW( g_progress, PBM_SETPOS, 0, 0 ); }
     set_buttons();
@@ -702,8 +1058,10 @@ static void go_next( void )
     case PG_TASK:
         g_task = SendMessageW( g_pctl[PG_TASK][1], BM_GETCHECK, 0, 0 ) == BST_CHECKED ? TASK_RESTORE :
                  SendMessageW( g_pctl[PG_TASK][2], BM_GETCHECK, 0, 0 ) == BST_CHECKED ? TASK_RESET : TASK_INSTALL;
-        g_install_fm = SendMessageW( g_opt_fm, BM_GETCHECK, 0, 0 ) == BST_CHECKED;
-        show_page( PG_READY );
+        show_page( g_task == TASK_RESET ? PG_READY : PG_ITEMS );
+        break;
+    case PG_ITEMS:
+        if (read_items_page()) show_page( PG_READY );
         break;
     case PG_READY:
         show_page( PG_INSTALL );
@@ -715,7 +1073,8 @@ static void go_next( void )
 
 static void go_back( void )
 {
-    if (g_page == PG_INFO || g_page == PG_TASK || g_page == PG_READY) show_page( g_page - 1 );
+    if (g_page == PG_READY) show_page( g_task == TASK_RESET ? PG_TASK : PG_ITEMS );
+    else if (g_page == PG_INFO || g_page == PG_TASK || g_page == PG_ITEMS) show_page( g_page - 1 );
 }
 
 static void ask_cancel( void )
@@ -781,9 +1140,9 @@ static void paint_wizard( HWND hwnd )
     }
     else
     {
-        static const WCHAR *const titles[] = { L"", L"Before you continue", L"What do you want to do?", L"Ready to continue",
+        static const WCHAR *const titles[] = { L"", L"Before you continue", L"What do you want to do?", L"Choose what to change", L"Ready to continue",
                                                 L"Please wait", L"" };
-        static const WCHAR *const subs[] = { L"", L"Read this short summary of what Setup changes.", L"Choose the task and the options.",
+        static const WCHAR *const subs[] = { L"", L"Read this short summary of what Setup changes.", L"Choose the task.", L"Tick the files and the folders Setup may touch.",
                                               L"Setup has enough information to start.", L"Setup is working. This only takes a moment.", L"" };
         RECT t;
 
@@ -841,14 +1200,10 @@ static void build_wizard( HWND hwnd )
 
     /* task */
     add_ctl( PG_TASK, L"BUTTON", L"Install or update the custom explorer (recommended)", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 30, y0 + 6, cw - 60, 22, ID_TASK1 );
-    add_ctl( PG_TASK, L"BUTTON", L"Restore the original explorer.exe", BS_AUTORADIOBUTTON, 30, y0 + 40, cw - 60, 22, ID_TASK2 );
+    add_ctl( PG_TASK, L"BUTTON", L"Restore the original files (from the .orig copies)", BS_AUTORADIOBUTTON, 30, y0 + 40, cw - 60, 22, ID_TASK2 );
     add_ctl( PG_TASK, L"BUTTON", L"Reset the saved taskbar / Start panel settings only", BS_AUTORADIOBUTTON, 30, y0 + 74, cw - 60, 22, ID_TASK3 );
-    g_opt_fm = add_ctl( PG_TASK, L"BUTTON", L"Also install the Files app (winshellfm.exe) as an alternative file manager",
-                        BS_AUTOCHECKBOX | WS_TABSTOP, 30, y0 + 130, cw - 60, 22, ID_OPT_FM );
-    add_ctl( PG_TASK, L"STATIC", L"The native File Explorer is always part of the custom explorer. The Files app can be chosen "
-                                 L"later in Settings > Start.", SS_LEFT, 52, y0 + 156, cw - 84, 40, 0 );
+    add_ctl( PG_TASK, L"STATIC", L"On the next page you choose which files and which folders (System32, SysWOW64, Wine lib i386-windows / x86_64-windows) to change.", SS_LEFT, 52, y0 + 118, cw - 84, 40, 0 );
     SendMessageW( g_pctl[PG_TASK][0], BM_SETCHECK, BST_CHECKED, 0 );
-    SendMessageW( g_opt_fm, BM_SETCHECK, BST_CHECKED, 0 );
 
     /* ready */
     g_ready_text = add_ctl( PG_READY, L"STATIC", L"", SS_LEFT, 30, y0 + 6, cw - 60, 250, 0 );
@@ -937,7 +1292,11 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show )
 
     lstrcpynW( low, cmdline ? cmdline : L"", ARRAYSIZE(low) );
     CharLowerBuffW( low, lstrlenW( low ) );
-    if (wcsstr( low, L"/nofm" )) g_install_fm = FALSE;
+    if (wcsstr( low, L"/nofm" )) g_comp[3].selected = FALSE;
+    if (wcsstr( low, L"/nodlg" )) g_comp[1].selected = FALSE;
+    if (wcsstr( low, L"/w32u" )) g_comp[2].selected = TRUE;
+    if (wcsstr( low, L"/sxs" )) { g_comp[4].selected = TRUE; g_comp[5].selected = TRUE; }
+    if (wcsstr( low, L"/noretry" )) g_ask_retry = FALSE;
     if (wcsstr( low, L"/install" ) || wcsstr( low, L"/restore" ) || wcsstr( low, L"/reset" ))
     {
         g_silent = TRUE;
