@@ -1214,6 +1214,7 @@ enum
     IDM_NAVPANE, IDM_DETAILSPANE, IDM_HIDDEN, IDM_EXTENSIONS, IDM_RIBBON_TOGGLE,
     IDM_VIEW_XLARGE, IDM_VIEW_LARGE, IDM_VIEW_SMALL, IDM_VIEW_LIST, IDM_VIEW_DETAILS, IDM_VIEW_TILES,
     IDM_SORT, IDM_SORT_NAME, IDM_SORT_DATE, IDM_SORT_TYPE, IDM_SORT_SIZE, IDM_SORT_ASC, IDM_SORT_DESC,
+    IDM_ZIP, IDM_UNZIP, IDM_UNDO, IDM_AUTOSIZE, IDM_OPTIONS,
     IDM_FOCUS_ADDRESS, IDM_FOCUS_SEARCH, IDM_FILETAB, IDM_QA_BASE = 3200   /* + index */
 };
 
@@ -1227,7 +1228,7 @@ enum
     I_DELETE, I_RENAME, I_NEWFOLDER, I_NEWITEM, I_PROPS, I_OPEN, I_SELALL, I_SELNONE, I_SELINV,
     I_DESKTOP, I_WINDOW, I_CMD, I_CLOSE, I_NAVPANE, I_DETPANE, I_HIDDEN, I_EXT, I_VIEW_XL, I_VIEW_L,
     I_VIEW_S, I_VIEW_LIST, I_VIEW_DET, I_VIEW_TILE, I_SORT, I_RIBBON, I_SEARCH, I_FOLDER, I_PC,
-    I_STAR, I_DRIVE, I_OPENWITH, I_HISTORY
+    I_STAR, I_DRIVE, I_OPENWITH, I_HISTORY, I_ZIP, I_UNZIP, I_UNDO, I_OPTIONS
 };
 
 /* ------------------------------------------------------------------ */
@@ -1317,6 +1318,13 @@ static void navigate( const WCHAR *path, BOOL record );
 static void relayout( void );
 static void update_selection_info( void );
 static void rebuild_order( void );
+static BOOL selected_is_zip( void );
+static int  hit_crumb( int x, int y );
+static int  undo_count;
+static void undo_rename( const WCHAR *new_path, const WCHAR *old_path );
+static void undo_create( const WCHAR *path );
+static BOOL transfer_clean( const WCHAR *list, const WCHAR *dest );
+static void undo_transfer( BOOL move, const WCHAR *list, const WCHAR *dest );
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                        */
@@ -1735,6 +1743,38 @@ static void draw_cmd_icon( HDC dc, int id, int x, int y, int s, BOOL enabled )
         Rectangle( dc, x, y + q, x + s, y + s - q );
         { HBRUSH b = CreateSolidBrush( green ); SelectObject( dc, b ); Rectangle( dc, x + s - q - 2, y + m + 1, x + s - q + 1, y + m + 4 ); SelectObject( dc, none ); DeleteObject( b ); }
         break;
+    case I_ZIP: case I_UNZIP:
+    {
+        int k;
+
+        draw_folder_shape( dc, x, y + q / 2, s * 7 / 8, yellow, dark );
+        for (k = 0; k < 4; k++) Rectangle( dc, x + m - 2, y + q + k * (s / 6), x + m + 2, y + q + k * (s / 6) + s / 10 );
+        if (id == I_UNZIP) { line( dc, x + s - q, y + m, x + s - q, y + s - 2 ); arrow_head( dc, x + s - q, y + s - 2, 3, q / 2 + 1 ); }
+        break;
+    }
+    case I_UNDO:
+    {
+        HPEN p2 = CreatePen( PS_SOLID, max( 2, s / 10 ), blue );
+
+        SelectObject( dc, p2 );
+        Arc( dc, x + q / 2, y + q / 2, x + s - q / 2, y + s - q / 2, x + m, y + q / 2, x + s - q / 2, y + m );
+        line( dc, x + m, y + q / 2 - 1, x + m - q, y + q / 2 + 1 );
+        line( dc, x + m, y + q / 2 - 1, x + m - q / 2, y + q + 2 );
+        SelectObject( dc, pen ); DeleteObject( p2 );
+        break;
+    }
+    case I_OPTIONS:
+    {
+        int k;
+
+        Ellipse( dc, x + q, y + q, x + s - q, y + s - q );
+        for (k = 0; k < 4; k++)
+        {
+            static const int dx[4] = { 1, 0, -1, 0 }, dy[4] = { 0, 1, 0, -1 };
+            line( dc, x + m + dx[k] * (m - q), y + m + dy[k] * (m - q), x + m + dx[k] * (m - 1), y + m + dy[k] * (m - 1) );
+        }
+        break;
+    }
     case I_HISTORY:
         Ellipse( dc, x, y, x + s, y + s );
         line( dc, x + m, y + m, x + m, y + q ); line( dc, x + m, y + m, x + m + q, y + m );
@@ -1770,7 +1810,8 @@ static struct rgroup grp_home[] =
     { L"Open", {
         { IDM_PROPERTIES, L"Properties", I_PROPS, TRUE },
         { IDM_OPEN, L"Open", I_OPEN },
-        { IDM_OPENWITH, L"Open with", I_OPENWITH } }, 3 },
+        { IDM_OPENWITH, L"Open with", I_OPENWITH },
+        { IDM_UNDO, L"Undo", I_UNDO } }, 4 },
     { L"Select", {
         { IDM_SELALL, L"Select all", I_SELALL },
         { IDM_SELNONE, L"Select none", I_SELNONE },
@@ -1783,6 +1824,9 @@ static struct rgroup grp_share[] =
         { IDM_NEW_SHORTCUT, L"Create shortcut", I_LINK, TRUE },
         { IDM_DESKTOP_SHORTCUT, L"Desktop shortcut", I_DESKTOP, TRUE },
         { IDM_COPY_PATH, L"Copy path", I_LINK, TRUE } }, 3 },
+    { L"Compress", {
+        { IDM_ZIP, L"Zip", I_ZIP, TRUE },
+        { IDM_UNZIP, L"Extract all", I_UNZIP, TRUE } }, 2 },
     { L"Window", {
         { IDM_NEWWINDOW, L"New window", I_WINDOW, TRUE },
         { IDM_CMD, L"Command prompt", I_CMD, TRUE } }, 2 },
@@ -1801,11 +1845,13 @@ static struct rgroup grp_view[] =
         { IDM_VIEW_TILES, L"Tiles", I_VIEW_TILE, FALSE, FALSE, TRUE },
         { IDM_VIEW_XLARGE, L"Extra large", I_VIEW_XL, FALSE, FALSE, TRUE } }, 6 },
     { L"Current view", {
-        { IDM_SORT, L"Sort by", I_SORT, TRUE, TRUE } }, 1 },
+        { IDM_SORT, L"Sort by", I_SORT, TRUE, TRUE },
+        { IDM_AUTOSIZE, L"Size all columns", I_VIEW_DET } }, 2 },
     { L"Show/hide", {
         { IDM_EXTENSIONS, L"File name extensions", I_EXT, FALSE, FALSE, TRUE },
         { IDM_HIDDEN, L"Hidden items", I_HIDDEN, FALSE, FALSE, TRUE },
-        { IDM_RIBBON_TOGGLE, L"Collapse the ribbon", I_RIBBON } }, 3 },
+        { IDM_RIBBON_TOGGLE, L"Collapse the ribbon", I_RIBBON },
+        { IDM_OPTIONS, L"Options", I_OPTIONS } }, 4 },
 };
 
 static struct rgroup *tab_groups( int tab, int *count )
@@ -1949,6 +1995,9 @@ static BOOL cmd_enabled( int id )
         return sel_count > 0 && folder;
     case IDM_RENAME: return sel_count == 1 && folder;
     case IDM_OPEN: case IDM_OPENWITH: return sel_count == 1;
+    case IDM_ZIP: return sel_count > 0 && folder && !in_search_results;
+    case IDM_UNZIP: return sel_count == 1 && folder && selected_is_zip();
+    case IDM_UNDO: return undo_count > 0;
     case IDM_PASTE: case IDM_PASTE_SHORTCUT: return folder && clipboard_has_files();
     case IDM_NEWFOLDER: case IDM_NEWITEM: return folder;
     case IDM_NEW_SHORTCUT: case IDM_DESKTOP_SHORTCUT: return sel_count > 0 || folder;
@@ -2317,6 +2366,7 @@ static WCHAR pending_select[MAX_PATH];
 
 static void free_items( void )
 {
+    if (list_wnd) SendMessageW( list_wnd, LVM_SETITEMCOUNT, 0, 0 );      /* the list must not ask for freed rows */
     free( items ); free( order );
     items = NULL; order = NULL;
     n_items = cap_items = n_order = 0;
@@ -2403,7 +2453,8 @@ static void load_folder( const WCHAR *dir )
     HANDLE h;
 
     path_join( pat, dir, L"*" );
-    h = FindFirstFileW( pat, &fd );
+    h = FindFirstFileExW( pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 2 /* FIND_FIRST_EX_LARGE_FETCH */ );
+    if (h == INVALID_HANDLE_VALUE) h = FindFirstFileW( pat, &fd );
     if (h == INVALID_HANDLE_VALUE) return;
     do
     {
@@ -2595,8 +2646,28 @@ static int item_icon( int idx )
                     (!lstrcmpiW( ext, L".exe" ) || !lstrcmpiW( ext, L".lnk" ) || !lstrcmpiW( ext, L".ico" ) ||
                      !lstrcmpiW( ext, L".dll" ) || !lstrcmpiW( ext, L".scr" ) || !lstrcmpiW( ext, L".cur" )));
 
+        /* the system icon list is slow on Wine: folders and ordinary files get the icon of their kind once */
+        static struct { WCHAR ext[16]; int icon; } kind_cache[160];
+        static int n_kind, dir_kind = -1;
+        int k;
+
         if (it->is_drive) lstrcpyW( full, it->name ); else path_join( full, cur_path, it->name );
-        it->icon = sys_icon_index( full, it->attr, real );
+        if (!real && (it->attr & FILE_ATTRIBUTE_DIRECTORY) && dir_kind >= 0) it->icon = dir_kind;
+        else if (!real && !(it->attr & FILE_ATTRIBUTE_DIRECTORY) && lstrlenW( ext ) < 16)
+        {
+            for (k = 0; k < n_kind; k++) if (!lstrcmpiW( kind_cache[k].ext, ext )) break;
+            if (k < n_kind) it->icon = kind_cache[k].icon;
+            else
+            {
+                it->icon = sys_icon_index( full, it->attr, FALSE );
+                if (n_kind < (int)ARRAY_SIZE(kind_cache)) { lstrcpyW( kind_cache[n_kind].ext, ext ); kind_cache[n_kind++].icon = it->icon; }
+            }
+        }
+        else
+        {
+            it->icon = sys_icon_index( full, it->attr, real );
+            if (!real && (it->attr & FILE_ATTRIBUTE_DIRECTORY)) dir_kind = it->icon;
+        }
     }
     return it->icon;
 }
@@ -3220,10 +3291,18 @@ static void do_paste( void )
 
     memset( to, 0, sizeof(to) );
     lstrcpynW( to, cur_path, MAX_PATH );
-    if (shell_op( move ? FO_MOVE : FO_COPY, from, to, FOF_RENAMEONCOLLISION | FOF_ALLOWUNDO, move ? L"Moving" : L"Copying" ) && move)
     {
-        if (OpenClipboard( main_wnd )) { EmptyClipboard(); CloseClipboard(); }
-        clip_cut_active = FALSE;
+        BOOL clean = transfer_clean( from, cur_path );
+
+        if (shell_op( move ? FO_MOVE : FO_COPY, from, to, FOF_RENAMEONCOLLISION | FOF_ALLOWUNDO, move ? L"Moving" : L"Copying" ))
+        {
+            if (clean) undo_transfer( move, from, cur_path );
+            if (move)
+            {
+                if (OpenClipboard( main_wnd )) { EmptyClipboard(); CloseClipboard(); }
+                clip_cut_active = FALSE;
+            }
+        }
     }
     free( from );
     reload_folder( TRUE );
@@ -3282,6 +3361,7 @@ static void fm_new_folder( void )
     unique_name( cur_path, L"New folder", L"", name );
     path_join( full, cur_path, name );
     if (!CreateDirectoryW( full, NULL )) { report_failure( L"Creating the folder", GetLastError() ); return; }
+    undo_create( full );
     reload_folder( FALSE );
     start_rename_of( name );
 }
@@ -3297,6 +3377,7 @@ static void new_text_file( void )
     h = CreateFileW( full, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL );
     if (h == INVALID_HANDLE_VALUE) { report_failure( L"Creating the file", GetLastError() ); return; }
     CloseHandle( h );
+    undo_create( full );
     reload_folder( FALSE );
     start_rename_of( name );
 }
@@ -3497,7 +3578,12 @@ static void transfer_to( BOOL move, const WCHAR *dest )
     if (!list) return;
     memset( to, 0, sizeof(to) );
     lstrcpynW( to, dest, MAX_PATH );
-    shell_op( move ? FO_MOVE : FO_COPY, list, to, FOF_RENAMEONCOLLISION | FOF_ALLOWUNDO, move ? L"Moving" : L"Copying" );
+    {
+        BOOL clean = transfer_clean( list, dest );
+
+        if (shell_op( move ? FO_MOVE : FO_COPY, list, to, FOF_RENAMEONCOLLISION | FOF_ALLOWUNDO, move ? L"Moving" : L"Copying" ) && clean)
+            undo_transfer( move, list, dest );
+    }
     free( list );
     reload_folder( TRUE );
 }
@@ -3642,6 +3728,709 @@ static void go_up( void )
 /* ------------------------------------------------------------------ */
 /* menus and commands                                                   */
 /* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* ZIP: compress (stored) and extract (stored + deflate), no libraries  */
+/* ------------------------------------------------------------------ */
+static DWORD crc_table[256];
+static BOOL  crc_ready;
+
+static DWORD crc32_update( DWORD crc, const BYTE *p, size_t n )
+{
+    if (!crc_ready)
+    {
+        DWORD i, k, c;
+
+        for (i = 0; i < 256; i++)
+        {
+            c = i;
+            for (k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            crc_table[i] = c;
+        }
+        crc_ready = TRUE;
+    }
+    crc = ~crc;
+    while (n--) crc = crc_table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+    return ~crc;
+}
+
+struct zip_entry { char *name; DWORD crc, size, offset; WORD time, date; BOOL dir; };
+struct zip_w { HANDLE h; struct zip_entry *e; int n, cap; DWORD pos; BOOL ok; };
+
+static BOOL zw_write( struct zip_w *z, const void *p, DWORD n )
+{
+    DWORD w = 0;
+
+    if (!z->ok) return FALSE;
+    if (n && (!WriteFile( z->h, p, n, &w, NULL ) || w != n)) { z->ok = FALSE; return FALSE; }
+    z->pos += n;
+    return TRUE;
+}
+
+static void put16( BYTE *p, WORD v ) { p[0] = (BYTE)v; p[1] = (BYTE)(v >> 8); }
+static void put32( BYTE *p, DWORD v ) { put16( p, (WORD)v ); put16( p + 2, (WORD)(v >> 16) ); }
+
+static void zip_add_path( struct zip_w *z, const WCHAR *full, const WCHAR *rel, int depth )
+{
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    struct zip_entry *e;
+    char name[MAX_PATH * 3];
+    BYTE hdr[30];
+    int nlen, i;
+    BOOL dir;
+    WCHAR relw[MAX_PATH + 2];
+
+    if (!z->ok || depth > 24 || z->n >= 60000) return;
+    if (!GetFileAttributesExW( full, GetFileExInfoStandard, &d )) return;
+    if (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return;
+    dir = (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (!dir && d.nFileSizeHigh) return;                      /* no ZIP64 */
+
+    lstrcpynW( relw, rel, MAX_PATH );
+    for (i = 0; relw[i]; i++) if (relw[i] == '\\') relw[i] = '/';
+    if (dir) lstrcatW( relw, L"/" );
+    nlen = WideCharToMultiByte( CP_UTF8, 0, relw, -1, name, sizeof(name), NULL, NULL ) - 1;
+    if (nlen <= 0) return;
+
+    if (z->n == z->cap)
+    {
+        struct zip_entry *tmp = realloc( z->e, (z->cap ? z->cap * 2 : 64) * sizeof(*tmp) );
+
+        if (!tmp) { z->ok = FALSE; return; }
+        z->e = tmp; z->cap = z->cap ? z->cap * 2 : 64;
+    }
+    e = &z->e[z->n];
+    memset( e, 0, sizeof(*e) );
+    e->name = _strdup( name );
+    e->dir = dir;
+    e->offset = z->pos;
+    e->size = dir ? 0 : d.nFileSizeLow;
+    { FILETIME lt; FileTimeToLocalFileTime( &d.ftLastWriteTime, &lt ); FileTimeToDosDateTime( &lt, &e->date, &e->time ); }
+
+    if (!dir)                                                   /* first pass: the CRC */
+    {
+        HANDLE f = CreateFileW( full, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+        BYTE *buf = malloc( 65536 );
+        DWORD got;
+
+        if (f == INVALID_HANDLE_VALUE || !buf) { if (f != INVALID_HANDLE_VALUE) CloseHandle( f ); free( buf ); free( e->name ); return; }
+        while (ReadFile( f, buf, 65536, &got, NULL ) && got) e->crc = crc32_update( e->crc, buf, got );
+        CloseHandle( f );
+        free( buf );
+    }
+    z->n++;
+
+    memset( hdr, 0, sizeof(hdr) );
+    put32( hdr, 0x04034b50 ); put16( hdr + 4, 20 ); put16( hdr + 6, 0x0800 ); put16( hdr + 8, 0 );
+    put16( hdr + 10, e->time ); put16( hdr + 12, e->date );
+    put32( hdr + 14, e->crc ); put32( hdr + 18, e->size ); put32( hdr + 22, e->size );
+    put16( hdr + 26, (WORD)strlen( e->name ) );
+    zw_write( z, hdr, sizeof(hdr) );
+    zw_write( z, e->name, (DWORD)strlen( e->name ) );
+
+    if (!dir)                                                   /* second pass: the bytes */
+    {
+        HANDLE f = CreateFileW( full, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+        BYTE *buf = malloc( 65536 );
+        DWORD got, left = e->size;
+
+        if (f == INVALID_HANDLE_VALUE || !buf) { z->ok = FALSE; if (f != INVALID_HANDLE_VALUE) CloseHandle( f ); free( buf ); return; }
+        while (left && ReadFile( f, buf, left < 65536 ? left : 65536, &got, NULL ) && got)
+        {
+            if (!zw_write( z, buf, got )) break;
+            left -= got;
+        }
+        if (left) z->ok = FALSE;                                /* the file changed while it was being read */
+        CloseHandle( f );
+        free( buf );
+        return;
+    }
+    {
+        WIN32_FIND_DATAW fd;
+        WCHAR pat[MAX_PATH];
+        HANDLE h;
+
+        path_join( pat, full, L"*" );
+        if ((h = FindFirstFileW( pat, &fd )) == INVALID_HANDLE_VALUE) return;
+        do
+        {
+            WCHAR sub_full[MAX_PATH], sub_rel[MAX_PATH];
+
+            if (!lstrcmpW( fd.cFileName, L"." ) || !lstrcmpW( fd.cFileName, L".." )) continue;
+            if (lstrlenW( full ) + lstrlenW( fd.cFileName ) + 2 >= MAX_PATH || lstrlenW( rel ) + lstrlenW( fd.cFileName ) + 2 >= MAX_PATH) continue;
+            path_join( sub_full, full, fd.cFileName );
+            path_join( sub_rel, rel, fd.cFileName );
+            zip_add_path( z, sub_full, sub_rel, depth + 1 );
+        } while (z->ok && FindNextFileW( h, &fd ));
+        FindClose( h );
+    }
+}
+
+static BOOL zip_create( const WCHAR *zip_path, const WCHAR *list )
+{
+    struct zip_w z;
+    const WCHAR *p;
+    BYTE rec[46], end[22];
+    DWORD cd_start, cd_size;
+    int i;
+
+    memset( &z, 0, sizeof(z) );
+    z.ok = TRUE;
+    z.h = CreateFileW( zip_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL );
+    if (z.h == INVALID_HANDLE_VALUE) return FALSE;
+
+    for (p = list; *p; p += lstrlenW( p ) + 1)
+        zip_add_path( &z, p, PathFindFileNameW( p ), 0 );
+
+    cd_start = z.pos;
+    for (i = 0; i < z.n && z.ok; i++)
+    {
+        struct zip_entry *e = &z.e[i];
+
+        memset( rec, 0, sizeof(rec) );
+        put32( rec, 0x02014b50 ); put16( rec + 4, 20 ); put16( rec + 6, 20 ); put16( rec + 8, 0x0800 );
+        put16( rec + 12, e->time ); put16( rec + 14, e->date );
+        put32( rec + 16, e->crc ); put32( rec + 20, e->size ); put32( rec + 24, e->size );
+        put16( rec + 28, (WORD)strlen( e->name ) );
+        put32( rec + 38, e->dir ? 0x10 : 0 );
+        put32( rec + 42, e->offset );
+        zw_write( &z, rec, sizeof(rec) );
+        zw_write( &z, e->name, (DWORD)strlen( e->name ) );
+    }
+    cd_size = z.pos - cd_start;
+    memset( end, 0, sizeof(end) );
+    put32( end, 0x06054b50 ); put16( end + 8, (WORD)z.n ); put16( end + 10, (WORD)z.n );
+    put32( end + 12, cd_size ); put32( end + 16, cd_start );
+    zw_write( &z, end, sizeof(end) );
+
+    FlushFileBuffers( z.h );
+    CloseHandle( z.h );
+    for (i = 0; i < z.n; i++) free( z.e[i].name );
+    free( z.e );
+    if (!z.ok || !z.n) { DeleteFileW( zip_path ); return FALSE; }
+    return TRUE;
+}
+
+/* ---- inflate (RFC 1951), the small table-less form ---- */
+#define PF_MAXBITS 15
+struct pf { const BYTE *in; size_t inlen, incnt; BYTE *out; size_t outlen, outcnt; int bitbuf, bitcnt, err; };
+struct pf_huff { short count[PF_MAXBITS + 1]; short symbol[288]; };
+
+static int pf_bits( struct pf *s, int need )
+{
+    long val = s->bitbuf;
+
+    while (s->bitcnt < need)
+    {
+        if (s->incnt == s->inlen) { s->err = 1; return 0; }
+        val |= (long)s->in[s->incnt++] << s->bitcnt;
+        s->bitcnt += 8;
+    }
+    s->bitbuf = (int)(val >> need);
+    s->bitcnt -= need;
+    return (int)(val & ((1L << need) - 1));
+}
+
+static int pf_decode( struct pf *s, const struct pf_huff *h )
+{
+    int len, code = 0, first = 0, count, index = 0;
+
+    for (len = 1; len <= PF_MAXBITS; len++)
+    {
+        code |= pf_bits( s, 1 );
+        if (s->err) return -10;
+        count = h->count[len];
+        if (code - count < first) return h->symbol[index + (code - first)];
+        index += count; first += count; first <<= 1; code <<= 1;
+    }
+    return -10;
+}
+
+static int pf_construct( struct pf_huff *h, const short *length, int n )
+{
+    int symbol, len, left;
+    short offs[PF_MAXBITS + 1];
+
+    for (len = 0; len <= PF_MAXBITS; len++) h->count[len] = 0;
+    for (symbol = 0; symbol < n; symbol++) h->count[length[symbol]]++;
+    if (h->count[0] == n) return 0;
+    left = 1;
+    for (len = 1; len <= PF_MAXBITS; len++) { left <<= 1; left -= h->count[len]; if (left < 0) return left; }
+    offs[1] = 0;
+    for (len = 1; len < PF_MAXBITS; len++) offs[len + 1] = offs[len] + h->count[len];
+    for (symbol = 0; symbol < n; symbol++) if (length[symbol]) h->symbol[offs[length[symbol]]++] = symbol;
+    return left;
+}
+
+static int pf_codes( struct pf *s, const struct pf_huff *lc, const struct pf_huff *dc )
+{
+    static const short lens[29] = { 3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258 };
+    static const short lext[29] = { 0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0 };
+    static const short dists[30] = { 1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577 };
+    static const short dext[30] = { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13 };
+    int symbol, len, dist;
+
+    do
+    {
+        symbol = pf_decode( s, lc );
+        if (symbol < 0) return symbol;
+        if (symbol < 256)
+        {
+            if (s->outcnt == s->outlen) return 1;
+            s->out[s->outcnt++] = (BYTE)symbol;
+        }
+        else if (symbol > 256)
+        {
+            symbol -= 257;
+            if (symbol >= 29) return -10;
+            len = lens[symbol] + pf_bits( s, lext[symbol] );
+            symbol = pf_decode( s, dc );
+            if (symbol < 0 || symbol >= 30) return -10;
+            dist = dists[symbol] + pf_bits( s, dext[symbol] );
+            if (s->err) return -10;
+            if ((size_t)dist > s->outcnt) return -11;
+            if (s->outcnt + len > s->outlen) return 1;
+            while (len--) { s->out[s->outcnt] = s->out[s->outcnt - dist]; s->outcnt++; }
+        }
+    } while (symbol != 256);
+    return 0;
+}
+
+static int pf_block( struct pf *s, int type )
+{
+    struct pf_huff lc, dc;
+    short lengths[320];
+    int symbol, nlen, ndist, ncode, index, err;
+
+    if (type == 1)
+    {
+        for (symbol = 0; symbol < 144; symbol++) lengths[symbol] = 8;
+        for (; symbol < 256; symbol++) lengths[symbol] = 9;
+        for (; symbol < 280; symbol++) lengths[symbol] = 7;
+        for (; symbol < 288; symbol++) lengths[symbol] = 8;
+        pf_construct( &lc, lengths, 288 );
+        for (symbol = 0; symbol < 30; symbol++) lengths[symbol] = 5;
+        pf_construct( &dc, lengths, 30 );
+    }
+    else
+    {
+        static const short order[19] = { 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 };
+
+        nlen = pf_bits( s, 5 ) + 257; ndist = pf_bits( s, 5 ) + 1; ncode = pf_bits( s, 4 ) + 4;
+        if (s->err || nlen > 286 || ndist > 30) return -3;
+        for (index = 0; index < ncode; index++) lengths[order[index]] = (short)pf_bits( s, 3 );
+        for (; index < 19; index++) lengths[order[index]] = 0;
+        if (pf_construct( &lc, lengths, 19 ) != 0) return -4;
+        index = 0;
+        while (index < nlen + ndist)
+        {
+            int len = 0, rep;
+
+            symbol = pf_decode( s, &lc );
+            if (symbol < 0) return symbol;
+            if (symbol < 16) lengths[index++] = (short)symbol;
+            else
+            {
+                if (symbol == 16) { if (!index) return -5; len = lengths[index - 1]; rep = 3 + pf_bits( s, 2 ); }
+                else if (symbol == 17) rep = 3 + pf_bits( s, 3 );
+                else rep = 11 + pf_bits( s, 7 );
+                if (index + rep > nlen + ndist) return -6;
+                while (rep--) lengths[index++] = (short)len;
+            }
+        }
+        if (lengths[256] == 0) return -9;
+        err = pf_construct( &lc, lengths, nlen );
+        if (err && (err < 0 || nlen - lc.count[0] != 1)) return -7;
+        err = pf_construct( &dc, lengths + nlen, ndist );
+        if (err && (err < 0 || ndist - dc.count[0] != 1)) return -8;
+    }
+    return pf_codes( s, &lc, &dc );
+}
+
+/* 0 = ok */
+static int inflate_mem( const BYTE *in, size_t inlen, BYTE *out, size_t outlen )
+{
+    struct pf s;
+    int last, type, err = 0;
+
+    memset( &s, 0, sizeof(s) );
+    s.in = in; s.inlen = inlen; s.out = out; s.outlen = outlen;
+    do
+    {
+        last = pf_bits( &s, 1 );
+        type = pf_bits( &s, 2 );
+        if (s.err) return -1;
+        if (type == 0)
+        {
+            unsigned len;
+
+            s.bitbuf = 0; s.bitcnt = 0;
+            if (s.incnt + 4 > s.inlen) return -1;
+            len = s.in[s.incnt] | (s.in[s.incnt + 1] << 8);
+            if (s.in[s.incnt + 2] != (BYTE)(~len & 0xff) || s.in[s.incnt + 3] != (BYTE)((~len >> 8) & 0xff)) return -2;
+            s.incnt += 4;
+            if (s.incnt + len > s.inlen || s.outcnt + len > s.outlen) return -1;
+            memcpy( s.out + s.outcnt, s.in + s.incnt, len );
+            s.incnt += len; s.outcnt += len;
+        }
+        else if (type == 1 || type == 2) err = pf_block( &s, type );
+        else return -1;
+        if (err) return err;
+    } while (!last);
+    return s.outcnt == outlen ? 0 : -1;
+}
+
+static void make_dirs( const WCHAR *path )          /* create every folder of a file path */
+{
+    WCHAR tmp[MAX_PATH];
+    WCHAR *p;
+
+    lstrcpynW( tmp, path, MAX_PATH );
+    for (p = tmp + 3; *p; p++)
+        if (*p == '\\') { *p = 0; CreateDirectoryW( tmp, NULL ); *p = '\\'; }
+}
+
+static DWORD rd16( const BYTE *p ) { return p[0] | (p[1] << 8); }
+static DWORD rd32( const BYTE *p ) { return rd16( p ) | (rd16( p + 2 ) << 16); }
+
+/* extracts every entry; returns the number of files written, -1 when the archive cannot be read */
+static int zip_extract( const WCHAR *zip_path, const WCHAR *dest )
+{
+    HANDLE f = CreateFileW( zip_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+    BYTE tail[66000], *cd = NULL;
+    DWORD fsize, tail_len, got, i, cd_size = 0, cd_off = 0, entries = 0, pos = 0;
+    int eocd = -1, files = 0;
+
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    fsize = GetFileSize( f, NULL );
+    if (fsize == INVALID_FILE_SIZE || fsize < 22) { CloseHandle( f ); return -1; }
+    tail_len = fsize < sizeof(tail) ? fsize : (DWORD)sizeof(tail);
+    SetFilePointer( f, (LONG)(fsize - tail_len), NULL, FILE_BEGIN );
+    if (!ReadFile( f, tail, tail_len, &got, NULL ) || got != tail_len) { CloseHandle( f ); return -1; }
+    for (i = tail_len - 22 + 1; i-- > 0; )
+        if (rd32( tail + i ) == 0x06054b50) { eocd = (int)i; break; }
+    if (eocd < 0) { CloseHandle( f ); return -1; }
+    entries = rd16( tail + eocd + 10 ); cd_size = rd32( tail + eocd + 12 ); cd_off = rd32( tail + eocd + 16 );
+    if (cd_off > fsize || cd_size > fsize - cd_off || cd_size < 46 * (entries ? 1 : 0) || cd_size > 64u * 1024 * 1024) { CloseHandle( f ); return -1; }
+    if (!(cd = malloc( cd_size ? cd_size : 1 ))) { CloseHandle( f ); return -1; }
+    SetFilePointer( f, (LONG)cd_off, NULL, FILE_BEGIN );
+    if (!ReadFile( f, cd, cd_size, &got, NULL ) || got != cd_size) { free( cd ); CloseHandle( f ); return -1; }
+
+    for (i = 0; i < entries; i++)
+    {
+        const BYTE *r = cd + pos;
+        WORD flags, method;
+        DWORD csize, usize, lho, crc, nlen, xlen, clen, k;
+        char nameu[MAX_PATH * 3];
+        WCHAR rel[MAX_PATH], out[MAX_PATH];
+        BOOL isdir, bad = FALSE;
+        BYTE lh[30];
+        BYTE *cbuf = NULL, *ubuf = NULL;
+        HANDLE o;
+
+        if (pos + 46 > cd_size || rd32( r ) != 0x02014b50) break;
+        flags = (WORD)rd16( r + 8 ); method = (WORD)rd16( r + 10 ); crc = rd32( r + 16 );
+        csize = rd32( r + 20 ); usize = rd32( r + 24 ); nlen = rd16( r + 28 ); xlen = rd16( r + 30 ); clen = rd16( r + 32 );
+        lho = rd32( r + 42 );
+        if (pos + 46 + nlen + xlen + clen > cd_size || nlen == 0 || nlen >= sizeof(nameu)) break;
+        memcpy( nameu, r + 46, nlen ); nameu[nlen] = 0;
+        pos += 46 + nlen + xlen + clen;
+
+        if (!MultiByteToWideChar( (flags & 0x0800) ? CP_UTF8 : CP_OEMCP, 0, nameu, -1, rel, MAX_PATH )) continue;
+        for (k = 0; rel[k]; k++) if (rel[k] == '/') rel[k] = '\\';
+        isdir = k && rel[k - 1] == '\\';
+        if (isdir) rel[k - 1] = 0;
+        /* never leave the target folder: no drive letters, no "..", no leading backslash */
+        if (rel[0] == '\\' || wcschr( rel, ':' ) || wcsstr( rel, L".." )) bad = TRUE;
+        if (bad || lstrlenW( dest ) + lstrlenW( rel ) + 2 >= MAX_PATH) continue;
+        path_join( out, dest, rel );
+
+        if (isdir) { make_dirs( out ); CreateDirectoryW( out, NULL ); continue; }
+        if ((flags & 1) || (method != 0 && method != 8) || usize > 512u * 1024 * 1024) continue;   /* encrypted / unsupported */
+
+        SetFilePointer( f, (LONG)lho, NULL, FILE_BEGIN );
+        if (!ReadFile( f, lh, 30, &got, NULL ) || got != 30 || rd32( lh ) != 0x04034b50) continue;
+        SetFilePointer( f, (LONG)(lho + 30 + rd16( lh + 26 ) + rd16( lh + 28 )), NULL, FILE_BEGIN );
+        make_dirs( out );
+        o = CreateFileW( out, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+        if (o == INVALID_HANDLE_VALUE) continue;
+
+        if (method == 0)
+        {
+            BYTE *buf = malloc( 65536 );
+            DWORD left = csize, w;
+
+            while (buf && left && ReadFile( f, buf, left < 65536 ? left : 65536, &got, NULL ) && got)
+            {
+                if (!WriteFile( o, buf, got, &w, NULL ) || w != got) break;
+                left -= got;
+            }
+            free( buf );
+            CloseHandle( o );
+            if (left) { DeleteFileW( out ); continue; }
+            files++;
+            continue;
+        }
+        cbuf = malloc( csize ? csize : 1 );
+        ubuf = malloc( usize ? usize : 1 );
+        if (cbuf && ubuf && ReadFile( f, cbuf, csize, &got, NULL ) && got == csize &&
+            inflate_mem( cbuf, csize, ubuf, usize ) == 0 && crc32_update( 0, ubuf, usize ) == crc)
+        {
+            DWORD w = 0;
+
+            if (usize == 0 || (WriteFile( o, ubuf, usize, &w, NULL ) && w == usize)) { CloseHandle( o ); files++; free( cbuf ); free( ubuf ); continue; }
+        }
+        CloseHandle( o );
+        DeleteFileW( out );
+        free( cbuf ); free( ubuf );
+    }
+    free( cd );
+    CloseHandle( f );
+    return files;
+}
+
+static BOOL selected_is_zip( void )
+{
+    int i = next_selected( -1 );
+    WCHAR path[MAX_PATH];
+
+    if (i < 0 || i >= n_order || !selected_path( i, path )) return FALSE;
+    if (items[order[i]].attr & FILE_ATTRIBUTE_DIRECTORY) return FALSE;
+    return !lstrcmpiW( PathFindExtensionW( path ), L".zip" );
+}
+
+static void do_zip( void )
+{
+    WCHAR *list = selected_list( NULL ), base[MAX_PATH], name[MAX_PATH], full[MAX_PATH];
+    int n = 0, i = next_selected( -1 );
+
+    if (!list || !cur_path[0]) { free( list ); return; }
+    for (const WCHAR *p = list; *p; p += lstrlenW( p ) + 1) n++;
+    if (n == 1 && i >= 0)
+    {
+        lstrcpyW( base, items[order[i]].name );
+        if (!(items[order[i]].attr & FILE_ATTRIBUTE_DIRECTORY)) PathRemoveExtensionW( base );
+    }
+    else lstrcpyW( base, PathFindFileNameW( cur_path ) );
+    if (!base[0]) lstrcpyW( base, L"Archive" );
+    unique_name( cur_path, base, L".zip", name );
+    path_join( full, cur_path, name );
+    SetCursor( LoadCursorW( NULL, (LPCWSTR)IDC_WAIT ) );
+    if (zip_create( full, list ))
+    {
+        undo_create( full );
+        reload_folder( FALSE );
+        select_by_name( name );
+    }
+    else report_failure( L"Compressing", GetLastError() );
+    SetCursor( LoadCursorW( NULL, (LPCWSTR)IDC_ARROW ) );
+    free( list );
+}
+
+static void do_unzip( void )
+{
+    WCHAR zip[MAX_PATH], base[MAX_PATH], name[MAX_PATH], dest[MAX_PATH];
+    int i = next_selected( -1 ), n;
+
+    if (i < 0 || !selected_path( i, zip )) return;
+    lstrcpyW( base, PathFindFileNameW( zip ) );
+    PathRemoveExtensionW( base );
+    unique_name( cur_path, base, L"", name );
+    path_join( dest, cur_path, name );
+    if (!CreateDirectoryW( dest, NULL )) { report_failure( L"Creating the folder", GetLastError() ); return; }
+    SetCursor( LoadCursorW( NULL, (LPCWSTR)IDC_WAIT ) );
+    n = zip_extract( zip, dest );
+    SetCursor( LoadCursorW( NULL, (LPCWSTR)IDC_ARROW ) );
+    if (n < 0)
+    {
+        RemoveDirectoryW( dest );
+        MessageBoxW( main_wnd, L"This ZIP file cannot be read.", L"Extract", MB_OK | MB_ICONWARNING );
+        return;
+    }
+    undo_create( dest );
+    reload_folder( FALSE );
+    select_by_name( name );
+    wsprintfW( status_text, L"%d file%s extracted", n, n == 1 ? L"" : L"s" );
+    InvalidateRect( main_wnd, &r_status, FALSE );
+}
+
+/* ------------------------------------------------------------------ */
+/* Undo (Ctrl+Z): rename, new item, move / copy                         */
+/* ------------------------------------------------------------------ */
+enum { UNDO_RENAME = 1, UNDO_CREATE, UNDO_MOVE, UNDO_COPY };
+struct undo_rec { int kind; WCHAR a[MAX_PATH], b[MAX_PATH]; WCHAR *list; };
+#define MAX_UNDO 16
+static struct undo_rec undo_stack[MAX_UNDO];
+
+static struct undo_rec *undo_new( int kind )
+{
+    if (undo_count == MAX_UNDO)
+    {
+        free( undo_stack[0].list );
+        memmove( undo_stack, undo_stack + 1, (MAX_UNDO - 1) * sizeof(undo_stack[0]) );
+        undo_count--;
+    }
+    memset( &undo_stack[undo_count], 0, sizeof(undo_stack[0]) );
+    undo_stack[undo_count].kind = kind;
+    return &undo_stack[undo_count++];
+}
+
+static void undo_rename( const WCHAR *new_path, const WCHAR *old_path )
+{
+    struct undo_rec *u = undo_new( UNDO_RENAME );
+    lstrcpynW( u->a, new_path, MAX_PATH ); lstrcpynW( u->b, old_path, MAX_PATH );
+}
+
+static void undo_create( const WCHAR *path )
+{
+    struct undo_rec *u = undo_new( UNDO_CREATE );
+    lstrcpynW( u->a, path, MAX_PATH );
+}
+
+/* the undo only knows the result when no name had to be changed: every <dest>\<name> must be new */
+static BOOL transfer_clean( const WCHAR *list, const WCHAR *dest )
+{
+    const WCHAR *p;
+    WCHAR d[MAX_PATH];
+
+    for (p = list; *p; p += lstrlenW( p ) + 1)
+    {
+        path_join( d, dest, PathFindFileNameW( p ) );
+        if (GetFileAttributesW( d ) != INVALID_FILE_ATTRIBUTES) return FALSE;
+    }
+    return TRUE;
+}
+
+static void undo_transfer( BOOL move, const WCHAR *list, const WCHAR *dest )
+{
+    struct undo_rec *u;
+    WCHAR d[MAX_PATH], src_dir[MAX_PATH];
+    size_t total = 2, off = 0;
+    const WCHAR *p;
+
+    if (!*list) return;
+    for (p = list; *p; p += lstrlenW( p ) + 1) total += lstrlenW( dest ) + lstrlenW( PathFindFileNameW( p ) ) + 2;
+    u = undo_new( move ? UNDO_MOVE : UNDO_COPY );
+    if (!(u->list = calloc( total, sizeof(WCHAR) ))) { undo_count--; return; }
+    for (p = list; *p; p += lstrlenW( p ) + 1)
+    {
+        path_join( d, dest, PathFindFileNameW( p ) );
+        lstrcpyW( u->list + off, d );
+        off += lstrlenW( d ) + 1;
+    }
+    lstrcpyW( src_dir, list );
+    PathRemoveFileSpecW( src_dir );
+    lstrcpynW( u->b, src_dir, MAX_PATH );
+}
+
+static void do_undo( void )
+{
+    struct undo_rec u;
+
+    if (undo_count <= 0) return;
+    u = undo_stack[--undo_count];
+    switch (u.kind)
+    {
+    case UNDO_RENAME:
+        if (!MoveFileW( u.a, u.b )) report_failure( L"Undo", GetLastError() );
+        break;
+    case UNDO_CREATE:
+    {
+        WCHAR from[MAX_PATH + 2];
+
+        memset( from, 0, sizeof(from) );
+        lstrcpynW( from, u.a, MAX_PATH );
+        shell_op( FO_DELETE, from, NULL, FOF_ALLOWUNDO, L"Undo" );
+        break;
+    }
+    case UNDO_MOVE:
+    {
+        WCHAR to[MAX_PATH + 2];
+
+        memset( to, 0, sizeof(to) );
+        lstrcpynW( to, u.b, MAX_PATH );
+        shell_op( FO_MOVE, u.list, to, FOF_ALLOWUNDO, L"Undo" );
+        break;
+    }
+    case UNDO_COPY:
+        shell_op( FO_DELETE, u.list, NULL, FOF_ALLOWUNDO, L"Undo" );
+        break;
+    }
+    free( u.list );
+    reload_folder( TRUE );
+}
+
+/* ------------------------------------------------------------------ */
+/* drag and drop of the selected items onto a folder (move; Ctrl = copy) */
+/* ------------------------------------------------------------------ */
+static BOOL dnd_active, dnd_valid;
+static WCHAR dnd_target[MAX_PATH];
+
+static void dnd_clear_hilite( void )
+{
+    SendMessageW( tree_wnd, TVM_SELECTITEM, TVGN_DROPHILITE, 0 );
+}
+
+static void dnd_update( POINT screen )
+{
+    HWND under = WindowFromPoint( screen );
+    POINT cl = screen;
+
+    dnd_valid = FALSE;
+    dnd_target[0] = 0;
+    if (under == tree_wnd)
+    {
+        TVHITTESTINFO hi;
+
+        ScreenToClient( tree_wnd, &cl );
+        hi.pt = cl;
+        if (SendMessageW( tree_wnd, TVM_HITTEST, 0, (LPARAM)&hi ) && hi.hItem)
+        {
+            struct tnode *n = tree_node( hi.hItem );
+
+            if (n && n->kind >= 2 && n->path[0]) { lstrcpyW( dnd_target, n->path ); dnd_valid = TRUE; }
+            SendMessageW( tree_wnd, TVM_SELECTITEM, TVGN_DROPHILITE, dnd_valid ? (LPARAM)hi.hItem : 0 );
+            if (dnd_valid) goto done;
+        }
+    }
+    else if (under == list_wnd)
+    {
+        LVHITTESTINFO hi;
+
+        ScreenToClient( list_wnd, &cl );
+        hi.pt = cl;
+        SendMessageW( list_wnd, LVM_HITTEST, 0, (LPARAM)&hi );
+        if (hi.iItem >= 0 && hi.iItem < n_order && (items[order[hi.iItem]].attr & FILE_ATTRIBUTE_DIRECTORY) &&
+            !((UINT)SendMessageW( list_wnd, LVM_GETITEMSTATE, hi.iItem, LVIS_SELECTED ) & LVIS_SELECTED))
+        {
+            selected_path( hi.iItem, dnd_target );
+            dnd_valid = TRUE;
+        }
+    }
+    else if (under == main_wnd)
+    {
+        int c;
+
+        ScreenToClient( main_wnd, &cl );
+        c = hit_crumb( cl.x, cl.y );
+        if (c > 0 && crumbs[c].path[0]) { lstrcpyW( dnd_target, crumbs[c].path ); dnd_valid = TRUE; }
+    }
+    dnd_clear_hilite();
+done:
+    if (dnd_valid && !lstrcmpiW( dnd_target, cur_path )) dnd_valid = FALSE;
+}
+
+static void dnd_finish( BOOL drop )
+{
+    BOOL copy = GetKeyState( VK_CONTROL ) < 0;
+
+    if (!dnd_active) return;
+    dnd_active = FALSE;
+    ReleaseCapture();
+    dnd_clear_hilite();
+    if (drop && dnd_valid && dnd_target[0]) transfer_to( !copy, dnd_target );
+    dnd_valid = FALSE;
+}
+
 static void apply_sort( int col, int desc )
 {
     if (col >= 0) sort_col = col;
@@ -3707,6 +4496,8 @@ static void show_file_menu( int x, int y )
     AppendMenuW( m, MF_STRING, IDM_CMD, L"Open command prompt" );
     AppendMenuW( m, MF_SEPARATOR, 0, NULL );
     AppendMenuW( m, MF_STRING, IDM_PIN, L"Pin this folder to Quick access" );
+    AppendMenuW( m, MF_STRING, IDM_CLEAR_HISTORY, L"Clear Open / Save dialog history" );
+    AppendMenuW( m, MF_STRING, IDM_OPTIONS, L"Options..." );
     AppendMenuW( m, MF_SEPARATOR, 0, NULL );
     AppendMenuW( m, MF_STRING, IDM_CLOSE, L"Close" );
     do_command( popup_at( m, x, y ) );
@@ -3729,6 +4520,8 @@ static void context_menu( BOOL on_item, int x, int y )
         AppendMenuW( m, MF_STRING, IDM_NEW_SHORTCUT, L"Create shortcut" );
         AppendMenuW( m, MF_STRING, IDM_DESKTOP_SHORTCUT, L"Send to Desktop (shortcut)" );
         AppendMenuW( m, MF_STRING, IDM_PIN, L"Pin to Quick access" );
+        AppendMenuW( m, MF_STRING, IDM_ZIP, L"Compress to ZIP file" );
+        if (selected_is_zip()) AppendMenuW( m, MF_STRING, IDM_UNZIP, L"Extract all..." );
         AppendMenuW( m, MF_SEPARATOR, 0, NULL );
         AppendMenuW( m, MF_STRING | (folder ? 0 : MF_GRAYED), IDM_DELETE, L"Delete" );
         AppendMenuW( m, MF_STRING | (sel_count == 1 && folder ? 0 : MF_GRAYED), IDM_RENAME, L"Rename" );
@@ -3802,6 +4595,31 @@ static void do_command( int id )
         i = next_selected( -1 );
         if (i >= 0 && cur_path[0]) { SetFocus( list_wnd ); SendMessageW( list_wnd, LVM_EDITLABELW, i, 0 ); }
         break;
+    case IDM_ZIP: do_zip(); break;
+    case IDM_UNZIP: do_unzip(); break;
+    case IDM_UNDO: do_undo(); break;
+    case IDM_AUTOSIZE:
+        { int c; for (c = 0; c < 4; c++) SendMessageW( list_wnd, LVM_SETCOLUMNWIDTH, c, LVSCW_AUTOSIZE ); }
+        break;
+    case IDM_OPTIONS: show_settings_window( NULL, SETTINGS_PAGE_START ); break;
+    case IDM_CLEAR_HISTORY:
+        {
+            HKEY k;
+            int c;
+
+            if (!RegOpenKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\FileDialog", 0, KEY_WRITE, &k ))
+            {
+                for (c = 0; c < 20; c++)
+                {
+                    WCHAR nm[24];
+
+                    wsprintfW( nm, L"Recent%d", c ); RegDeleteValueW( k, nm );
+                    wsprintfW( nm, L"Search%d", c ); RegDeleteValueW( k, nm );
+                }
+                RegCloseKey( k );
+            }
+        }
+        break;
     case IDM_NEWFOLDER: fm_new_folder(); break;
     case IDM_NEW_TEXT: new_text_file(); break;
     case IDM_NEW_SHORTCUT + 1000: new_shortcut_dialog(); break;
@@ -3871,6 +4689,7 @@ static BOOL handle_key( UINT vk )
 {
     BOOL ctrl = GetKeyState( VK_CONTROL ) < 0, shift = GetKeyState( VK_SHIFT ) < 0, alt = GetKeyState( VK_MENU ) < 0;
 
+    if (dnd_active && vk == VK_ESCAPE) { dnd_finish( FALSE ); return TRUE; }
     if (alt && vk == VK_LEFT) { go_back(); return TRUE; }
     if (alt && vk == VK_RIGHT) { go_forward(); return TRUE; }
     if (alt && vk == VK_UP) { go_up(); return TRUE; }
@@ -3892,6 +4711,7 @@ static BOOL handle_list_key( UINT vk )
 {
     BOOL ctrl = GetKeyState( VK_CONTROL ) < 0, shift = GetKeyState( VK_SHIFT ) < 0;
 
+    if (ctrl && vk == 'Z') { do_command( IDM_UNDO ); return TRUE; }
     if (ctrl && vk == 'C') { do_command( IDM_COPY ); return TRUE; }
     if (ctrl && vk == 'X') { do_command( IDM_CUT ); return TRUE; }
     if (ctrl && vk == 'V') { do_command( IDM_PASTE ); return TRUE; }
@@ -4158,6 +4978,7 @@ static void list_end_edit( NMLVDISPINFOW *di, LRESULT *res )
         report_failure( L"Renaming", GetLastError() );
         return;
     }
+    undo_rename( newp, oldp );
     lstrcpynW( items[idx].name, newname, MAX_PATH );
     items[idx].icon = -1;
     type_text( &items[idx] );
@@ -4193,6 +5014,13 @@ static LRESULT on_notify( NMHDR *nh )
             if (col == sort_col) apply_sort( -1, !sort_desc ); else apply_sort( col, 0 );
             return 0;
         }
+        case LVN_BEGINDRAG:
+            if (cur_path[0] && !in_search_results && sel_count > 0 && !dnd_active)
+            {
+                dnd_active = TRUE; dnd_valid = FALSE; dnd_target[0] = 0;
+                SetCapture( main_wnd );
+            }
+            return 0;
         case LVN_KEYDOWN:
             if (handle_list_key( ((NMLVKEYDOWN *)nh)->wVKey )) return 1;
             return 0;
@@ -4450,6 +5278,15 @@ static LRESULT CALLBACK main_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
             TrackMouseEvent( &te );
             tracking = TRUE;
         }
+        if (dnd_active)
+        {
+            POINT sp = { x, y };
+
+            ClientToScreen( hwnd, &sp );
+            dnd_update( sp );
+            SetCursor( LoadCursorW( NULL, (LPCWSTR)(dnd_valid ? IDC_HAND : IDC_NO) ) );
+            return 0;
+        }
         if (dragging_split)
         {
             int dx = x - drag_x0;
@@ -4468,9 +5305,15 @@ static LRESULT CALLBACK main_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
         set_hot( -1, -1, -1 );
         return 0;
 
+    case WM_CAPTURECHANGED:
+        if (dnd_active && (HWND)lp != hwnd) { dnd_active = FALSE; dnd_valid = FALSE; dnd_clear_hilite(); }
+        return 0;
+
     case WM_SETCURSOR:
     {
         POINT pt;
+
+        if (dnd_active) { SetCursor( LoadCursorW( NULL, (LPCWSTR)(dnd_valid ? IDC_HAND : IDC_NO) ) ); return TRUE; }
 
         GetCursorPos( &pt );
         ScreenToClient( hwnd, &pt );
@@ -4526,6 +5369,7 @@ static LRESULT CALLBACK main_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
     {
         int x = (short)LOWORD( lp ), y = (short)HIWORD( lp );
 
+        if (dnd_active) { dnd_finish( TRUE ); return 0; }
         if (dragging_split) { dragging_split = FALSE; ReleaseCapture(); save_prefs(); return 0; }
         if (press_rr >= 0)
         {

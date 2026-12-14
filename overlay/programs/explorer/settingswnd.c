@@ -252,6 +252,7 @@ static void build_taskbar(void)
     toggle( L"Automatically hide the taskbar", &tb_cfg.autohide );
     w = slider( L"Hide it again after", &tb_cfg.autohide_delay, 0, 30, L" s" );            depends( w, &tb_cfg.autohide, TRUE );
     w = toggle( L"Show a reveal bar while the taskbar is hidden", &tb_cfg.reveal_enabled ); depends( w, &tb_cfg.autohide, TRUE );
+    toggle( L"Show the reveal bar automatically when an app is maximized or full screen", &tb_cfg.reveal_auto );
     w = slider( L"Reveal bar thickness", &tb_cfg.reveal_thickness, 1, 12, L" px" );         depends( w, &tb_cfg.reveal_enabled, TRUE );
     w = slider( L"Reveal bar length", &tb_cfg.reveal_length_pct, 5, 100, L" %" );           depends( w, &tb_cfg.reveal_enabled, TRUE );
     w = combo( L"Reveal bar position", &tb_cfg.reveal_align, align_names, 3 );              depends( w, &tb_cfg.reveal_enabled, TRUE );

@@ -50,7 +50,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(explorer);
 #define TIMER_SYNC        21
 #define TIMER_BOOT        22
 #define TIMER_TOP         23
-#define TOP_MS            150
+#define TOP_MS            60
+#define WM_FG_CHANGED     (WM_APP + 17)
 #define BOOT_OK_MS        6000
 #define POLL_MS           100
 #define SYNC_MS           500
@@ -290,7 +291,7 @@ static void update_work_area(void)
     get_screen_size( &sw, &sh );
     SetRect( &wa, 0, 0, sw, sh );
 
-    if (!tb_cfg.autohide)
+    if (!eff_autohide())
     {
         switch (tb_cfg.edge)
         {
@@ -316,6 +317,13 @@ static void update_work_area(void)
     }
 }
 
+/* Auto reveal bar: while an application is maximized or full screen the taskbar behaves as if
+ * "auto-hide" and "reveal bar" were on (setting tb_cfg.reveal_auto). */
+static BOOL fs_active;
+
+static BOOL eff_autohide(void) { return tb_cfg.autohide || fs_active; }
+static BOOL eff_reveal(void)   { return tb_cfg.reveal_enabled || fs_active; }
+
 static void get_reveal_rect( RECT *r )
 {
     int sw, sh, full, len, off, t;
@@ -323,7 +331,7 @@ static void get_reveal_rect( RECT *r )
     get_screen_size( &sw, &sh );
     full = tb_is_horizontal() ? sw : sh;
 
-    if (tb_cfg.reveal_enabled)
+    if (eff_reveal())
     {
         len = full * tb_cfg.reveal_length_pct / 100;
         len = max( len, ui_scale( 16 ) );
@@ -1041,7 +1049,7 @@ static void show_reveal(void)
 {
     RECT r;
 
-    if (!tb_cfg.reveal_enabled || !reveal_wnd) return;
+    if (!eff_reveal() || !reveal_wnd) return;
     get_reveal_rect( &r );
     SetWindowPos( reveal_wnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
                   SWP_NOACTIVATE | SWP_SHOWWINDOW );
@@ -1051,6 +1059,11 @@ static void show_reveal(void)
 static void hide_reveal(void)
 {
     if (reveal_wnd) ShowWindow( reveal_wnd, SW_HIDE );
+}
+
+static void hide_reveal_if_not_wanted(void)
+{
+    if (!hidden && reveal_wnd) hide_reveal();
 }
 
 static void collapse_taskbar(void)
@@ -1078,7 +1091,7 @@ static void expand_taskbar(void)
 static void update_autohide_timer(void)
 {
     if (!tray_wnd) return;
-    if (tb_cfg.autohide) SetTimer( tray_wnd, TIMER_POLL, POLL_MS, NULL );
+    if (tb_cfg.autohide || tb_cfg.reveal_auto) SetTimer( tray_wnd, TIMER_POLL, POLL_MS, NULL );
     else KillTimer( tray_wnd, TIMER_POLL );
 }
 
@@ -1113,7 +1126,56 @@ static BOOL CALLBACK fullscreen_enum( HWND hwnd, LPARAM lp )
 
 static void fullscreen_maximized_windows(void)
 {
-    if (tb_cfg.autohide && tb_cfg.reveal_enabled) EnumWindows( fullscreen_enum, 0 );
+    if (eff_autohide() && eff_reveal()) EnumWindows( fullscreen_enum, 0 );
+}
+
+/* is the foreground program maximized or covering the whole monitor? */
+static BOOL foreground_is_fullscreen( BOOL *unknown )
+{
+    HWND fg = GetForegroundWindow();
+    RECT wr;
+    MONITORINFO mi;
+    DWORD pid = 0;
+    WCHAR cls[32];
+
+    *unknown = FALSE;
+    if (!fg) return FALSE;
+    GetWindowThreadProcessId( fg, &pid );
+    if (pid == GetCurrentProcessId()) { *unknown = TRUE; return FALSE; }    /* taskbar / Start panel */
+    if (!IsWindowVisible( fg ) || IsIconic( fg )) return FALSE;
+    if (GetClassNameW( fg, cls, ARRAY_SIZE(cls) ) && (!lstrcmpW( cls, L"Progman" ) || !lstrcmpW( cls, L"WorkerW" ) ||
+                                                      !lstrcmpW( cls, L"Shell_TrayWnd" ))) return FALSE;
+    if (GetWindowLongW( fg, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) return FALSE;
+    if (IsZoomed( fg )) return TRUE;
+    memset( &mi, 0, sizeof(mi) );
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW( MonitorFromWindow( fg, MONITOR_DEFAULTTONEAREST ), &mi ) || !GetWindowRect( fg, &wr )) return FALSE;
+    return wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top &&
+           wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom;
+}
+
+static void update_fullscreen_state(void)
+{
+    BOOL unknown, now_fs;
+
+    if (!tb_cfg.reveal_auto)
+    {
+        if (fs_active) { fs_active = FALSE; if (hidden && !tb_cfg.autohide) expand_taskbar(); }
+        return;
+    }
+    now_fs = foreground_is_fullscreen( &unknown );
+    if (unknown || now_fs == fs_active) return;
+    fs_active = now_fs;
+    if (fs_active)
+    {
+        if (!hidden && !menu_active && !start_panel_visible()) collapse_taskbar();     /* bar away, reveal bar shown */
+        else update_work_area();
+    }
+    else if (!tb_cfg.autohide)
+    {
+        if (hidden) expand_taskbar(); else update_work_area();
+        hide_reveal_if_not_wanted();
+    }
 }
 
 static void poll_autohide(void)
@@ -1121,7 +1183,8 @@ static void poll_autohide(void)
     POINT pt;
     DWORD now = GetTickCount();
 
-    if (!tb_cfg.autohide) return;
+    update_fullscreen_state();
+    if (!eff_autohide()) return;
     fullscreen_maximized_windows();
     GetCursorPos( &pt );
 
@@ -2044,6 +2107,15 @@ static void keep_on_top(void)
         SetWindowPos( tray_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
     if (hidden && reveal_wnd && IsWindowVisible( reveal_wnd ) && covered_by_other( reveal_wnd ))
         SetWindowPos( reveal_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+    start_panel_keep_on_top();          /* applications always stay behind the Start panel as well */
+}
+
+/* react at once when another program takes the foreground (full-screen games raise themselves then) */
+static HWINEVENTHOOK fg_hook;
+
+static void CALLBACK fg_event_proc( HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG obj, LONG child, DWORD tid, DWORD time )
+{
+    if (tray_wnd) PostMessageW( tray_wnd, WM_FG_CHANGED, 0, 0 );
 }
 
 /* When the driver ignores SPI_SETWORKAREA, maximized windows would run underneath the bar. Windows
@@ -2054,7 +2126,7 @@ static void enforce_work_area(void)
     struct app_item *app;
     int border = GetSystemMetrics( SM_CXSIZEFRAME ) + 2;
 
-    if (workarea_honored || tb_cfg.autohide || hidden) return;
+    if (workarea_honored || eff_autohide() || hidden) return;
 
     LIST_FOR_EACH_ENTRY( app, &apps, struct app_item, entry )
     {
@@ -2220,6 +2292,12 @@ BOOL taskbar_handle_message( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT 
     case WM_DRAWITEM:
         return ui_menu_handle( msg, lp, result );
 
+    case WM_FG_CHANGED:
+        keep_on_top();
+        update_fullscreen_state();
+        *result = 0;
+        return TRUE;
+
     case WM_SETTINGCHANGE:
         if (wp == SPI_SETWORKAREA) return TRUE;
         bg_valid = FALSE;
@@ -2285,6 +2363,7 @@ void taskbar_init( HWND hwnd )
     SetTimer( hwnd, TIMER_SYNC, SYNC_MS, NULL );
     SetTimer( hwnd, TIMER_BOOT, BOOT_OK_MS, NULL );
     SetTimer( hwnd, TIMER_TOP, TOP_MS, NULL );
+    if (!fg_hook) fg_hook = SetWinEventHook( EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, fg_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT );
 }
 
 void taskbar_show(void)
@@ -2308,7 +2387,8 @@ void taskbar_settings_changed(void)
 
     bg_valid = FALSE;
 
-    if (hidden && !tb_cfg.autohide)
+    if (!tb_cfg.reveal_auto) fs_active = FALSE;
+    if (hidden && !eff_autohide())
     {
         hidden = FALSE;
         hide_reveal();

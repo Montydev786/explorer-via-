@@ -176,6 +176,7 @@ void tb_settings_defaults(void)
     tb_cfg.autohide             = FALSE;
     tb_cfg.autohide_delay       = 2;
     tb_cfg.reveal_enabled       = FALSE;
+    tb_cfg.reveal_auto          = TRUE;
     tb_cfg.reveal_thickness     = 3;
     tb_cfg.reveal_length_pct    = 30;
     tb_cfg.reveal_align         = TB_ALIGN_CENTER;
@@ -303,6 +304,7 @@ void tb_settings_load(void)
     read_bool( key, L"AutoHide",          &tb_cfg.autohide );
     read_int( key, L"AutoHideDelay",      &tb_cfg.autohide_delay, 0, 30 );
     read_bool( key, L"RevealEnabled",     &tb_cfg.reveal_enabled );
+    read_bool( key, L"RevealAuto",        &tb_cfg.reveal_auto );
     read_int( key, L"RevealThickness",    &tb_cfg.reveal_thickness, 1, 12 );
     read_int( key, L"RevealLengthPercent",&tb_cfg.reveal_length_pct, 5, 100 );
     read_int( key, L"RevealAlign",        &tb_cfg.reveal_align, 0, 2 );
@@ -481,6 +483,7 @@ void tb_settings_save(void)
     write_dword( key, L"AutoHide",           tb_cfg.autohide );
     write_dword( key, L"AutoHideDelay",      tb_cfg.autohide_delay );
     write_dword( key, L"RevealEnabled",      tb_cfg.reveal_enabled );
+    write_dword( key, L"RevealAuto",         tb_cfg.reveal_auto );
     write_dword( key, L"RevealThickness",    tb_cfg.reveal_thickness );
     write_dword( key, L"RevealLengthPercent",tb_cfg.reveal_length_pct );
     write_dword( key, L"RevealAlign",        tb_cfg.reveal_align );

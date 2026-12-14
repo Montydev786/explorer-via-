@@ -80,6 +80,7 @@ struct tb_settings
     BOOL     autohide;
     int      autohide_delay;       /* seconds before hiding again, 0..30 */
     BOOL     reveal_enabled;       /* draw a visible reveal bar while hidden */
+    BOOL     reveal_auto;          /* hide the bar + show the reveal bar while an app is maximized / full screen */
     int      reveal_thickness;     /* 1..12 px */
     int      reveal_length_pct;    /* 5..100 */
     int      reveal_align;         /* TB_ALIGN_* */
@@ -283,6 +284,7 @@ extern void systray_relayout_icons(void);
 extern BOOL show_start_panel( HWND owner );             /* FALSE: use classic menu */
 extern void hide_start_panel(void);
 extern BOOL start_panel_visible(void);
+extern void start_panel_keep_on_top(void);
 extern void startpanel_settings_changed(void);
 
 #define SETTINGS_PAGE_HOME      (-1)

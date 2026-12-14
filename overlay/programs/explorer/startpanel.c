@@ -72,11 +72,12 @@ struct app_entry
     BOOL  icon_loaded;
     COLORREF color;            /* tile colour from the icon */
     BOOL  color_set;
+    WCHAR group[64];           /* Start-menu folder (first level) the shortcut lives in, "" = none */
 };
 
 enum { BAR_MENU, BAR_USER, BAR_DOCS, BAR_PICS, BAR_SETTINGS, BAR_POWER, BAR_COUNT };
-enum { CELL_APP, CELL_HEADER };
-enum { HIT_NONE, HIT_BAR, HIT_USER, HIT_LCOLLAPSE, HIT_TCOLLAPSE, HIT_SHUFFLE, HIT_APP, HIT_TILE, HIT_LINK };
+enum { CELL_APP, CELL_HEADER, CELL_FOLDER };
+enum { HIT_NONE, HIT_BAR, HIT_USER, HIT_LCOLLAPSE, HIT_TCOLLAPSE, HIT_SHUFFLE, HIT_APP, HIT_TILE, HIT_LINK, HIT_FOLDER };
 
 struct cell { RECT rc; int kind; int index; WCHAR letter; };
 struct hit  { int kind; int index; };
@@ -112,6 +113,9 @@ static int list_scroll, tiles_scroll, links_scroll;
 static struct hit hot;
 static int sel_vis = -1;
 static BOOL bar_expanded, menu_open, tracking, sb_dragging;
+static BOOL pan_pending, panning;           /* drag the app list with the mouse or a finger */
+static POINT pan_origin;
+static int pan_start_scroll;
 static int sb_grab;
 static WCHAR filter[128];
 
@@ -225,7 +229,7 @@ static void free_entries(void)
     n_entries = cap_entries = 0;
 }
 
-static void add_entry( const WCHAR *name, const WCHAR *path )
+static void add_entry_g( const WCHAR *name, const WCHAR *path, const WCHAR *group )
 {
     int i;
 
@@ -244,10 +248,16 @@ static void add_entry( const WCHAR *name, const WCHAR *path )
     memset( &entries[n_entries], 0, sizeof(entries[0]) );
     lstrcpynW( entries[n_entries].name, name, ARRAY_SIZE(entries[0].name) );
     lstrcpynW( entries[n_entries].path, path, MAX_PATH );
+    if (group) lstrcpynW( entries[n_entries].group, group, ARRAY_SIZE(entries[0].group) );
     n_entries++;
 }
 
-static void scan_dir( const WCHAR *dir, int depth )
+static void add_entry( const WCHAR *name, const WCHAR *path )
+{
+    add_entry_g( name, path, NULL );
+}
+
+static void scan_dir( const WCHAR *dir, int depth, const WCHAR *group )
 {
     WIN32_FIND_DATAW fd;
     WCHAR pattern[MAX_PATH];
@@ -273,7 +283,7 @@ static void scan_dir( const WCHAR *dir, int depth )
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
         {
-            if (depth < 4) scan_dir( full, depth + 1 );
+            if (depth < 4) scan_dir( full, depth + 1, depth == 0 ? fd.cFileName : group );
             continue;
         }
         dot = wcsrchr( fd.cFileName, '.' );
@@ -284,7 +294,7 @@ static void scan_dir( const WCHAR *dir, int depth )
         memcpy( name, fd.cFileName, len * sizeof(WCHAR) );
         name[len] = 0;
         if (StrStrIW( name, L"uninstall" )) continue;
-        add_entry( name, full );
+        add_entry_g( name, full, group );
     }
     while (FindNextFileW( h, &fd ));
     FindClose( h );
@@ -310,8 +320,8 @@ static void scan_start_menu(void)
 
     free_entries();
 
-    if (SUCCEEDED( SHGetFolderPathW( NULL, CSIDL_PROGRAMS, NULL, 0, path ))) scan_dir( path, 0 );
-    if (SUCCEEDED( SHGetFolderPathW( NULL, CSIDL_COMMON_PROGRAMS, NULL, 0, path ))) scan_dir( path, 0 );
+    if (SUCCEEDED( SHGetFolderPathW( NULL, CSIDL_PROGRAMS, NULL, 0, path ))) scan_dir( path, 0, NULL );
+    if (SUCCEEDED( SHGetFolderPathW( NULL, CSIDL_COMMON_PROGRAMS, NULL, 0, path ))) scan_dir( path, 0, NULL );
 
     if (GetModuleFileNameW( NULL, self, ARRAY_SIZE(self) )) add_entry( L"File Explorer", self );
     add_builtin( L"Control Panel",      L"%SystemRoot%\\system32\\control.exe" );
@@ -585,6 +595,52 @@ static void add_cell( int kind, int index, WCHAR letter, int l, int t, int r, in
     n_cells++;
 }
 
+/* ---- Windows 10 style groups: Start-menu folders open like an accordion inside the list ---- */
+#define MAX_GROUPS 64
+static WCHAR group_names[MAX_GROUPS][64];
+static int   n_groups;
+static WCHAR open_groups[MAX_GROUPS][64];
+static int   n_open_groups;
+
+static BOOL group_is_open( const WCHAR *name )
+{
+    int i;
+
+    for (i = 0; i < n_open_groups; i++) if (!lstrcmpiW( open_groups[i], name )) return TRUE;
+    return FALSE;
+}
+
+static void group_toggle( const WCHAR *name )
+{
+    int i;
+
+    for (i = 0; i < n_open_groups; i++)
+        if (!lstrcmpiW( open_groups[i], name ))
+        {
+            memmove( open_groups[i], open_groups[i + 1], (n_open_groups - i - 1) * sizeof(open_groups[0]) );
+            n_open_groups--;
+            return;
+        }
+    if (n_open_groups < MAX_GROUPS) lstrcpynW( open_groups[n_open_groups++], name, 64 );
+}
+
+static int group_id( const WCHAR *name )
+{
+    int i;
+
+    for (i = 0; i < n_groups; i++) if (!lstrcmpiW( group_names[i], name )) return i;
+    if (n_groups >= MAX_GROUPS) return -1;
+    lstrcpynW( group_names[n_groups], name, 64 );
+    return n_groups++;
+}
+
+struct list_item { int entry; int group; const WCHAR *key; };
+
+static int cmp_list_items( const void *a, const void *b )
+{
+    return lstrcmpiW( ((const struct list_item *)a)->key, ((const struct list_item *)b)->key );
+}
+
 static int list_max_scroll(void)
 {
     return max( 0, app_content_h - (r_lbody.bottom - r_lbody.top) );
@@ -601,7 +657,7 @@ static int links_max_scroll(void)
 }
 
 /* positions of every app cell, tile and link inside the current regions and scroll offsets */
-static void layout_cells(void)
+static void layout_cells_pass(void)
 {
     int mode = tb_cfg.sp_list_mode, i;
 
@@ -612,28 +668,68 @@ static void layout_cells(void)
     {
         int bw = r_lbody.right - r_lbody.left;
 
-        list_scroll = max( 0, min( list_max_scroll(), list_scroll ));
         if (mode == SP_VIEW_LIST)
         {
             WCHAR last = 0;
             int y = 0;
+            struct list_item *li = malloc( (size_t)(n_vis + MAX_GROUPS + 1) * sizeof(*li) );
+            int n_li = 0, k;
 
-            for (i = 0; i < n_vis; i++)
+            n_groups = 0;
+            if (li)
             {
-                int e = vis[i];
-                WCHAR letter = entry_letter( entries[e].name );
-
-                if (!filter[0] && letter != last)
+                for (i = 0; i < n_vis; i++)
                 {
-                    add_cell( CELL_HEADER, e, letter, r_lbody.left, r_lbody.top + y - list_scroll,
-                              r_lbody.right, r_lbody.top + y + S( 30 ) - list_scroll );
-                    y += S( 30 );
-                    last = letter;
+                    int e = vis[i];
+
+                    if (!filter[0] && entries[e].group[0])
+                    {
+                        int g = group_id( entries[e].group );
+
+                        if (g >= 0)
+                        {
+                            for (k = 0; k < n_li; k++) if (li[k].group == g) break;
+                            if (k == n_li) { li[n_li].entry = -1; li[n_li].group = g; li[n_li].key = group_names[g]; n_li++; }
+                            continue;
+                        }
+                    }
+                    li[n_li].entry = e; li[n_li].group = -1; li[n_li].key = entries[e].name; n_li++;
                 }
-                add_cell( CELL_APP, e, 0, r_lbody.left, r_lbody.top + y - list_scroll, r_lbody.right,
-                          r_lbody.top + y + S( 40 ) - list_scroll );
-                y += S( 40 );
+                if (!filter[0]) qsort( li, n_li, sizeof(*li), cmp_list_items );
+
+                for (k = 0; k < n_li; k++)
+                {
+                    WCHAR letter = entry_letter( li[k].key );
+                    int e = li[k].entry;
+
+                    if (!filter[0] && letter != last)
+                    {
+                        add_cell( CELL_HEADER, e >= 0 ? e : 0, letter, r_lbody.left, r_lbody.top + y - list_scroll,
+                                  r_lbody.right, r_lbody.top + y + S( 30 ) - list_scroll );
+                        y += S( 30 );
+                        last = letter;
+                    }
+                    if (e >= 0)
+                    {
+                        add_cell( CELL_APP, e, 0, r_lbody.left, r_lbody.top + y - list_scroll, r_lbody.right,
+                                  r_lbody.top + y + S( 40 ) - list_scroll );
+                        y += S( 40 );
+                        continue;
+                    }
+                    add_cell( CELL_FOLDER, li[k].group, 0, r_lbody.left, r_lbody.top + y - list_scroll, r_lbody.right,
+                              r_lbody.top + y + S( 40 ) - list_scroll );
+                    y += S( 40 );
+                    if (group_is_open( group_names[li[k].group] ))
+                        for (i = 0; i < n_vis; i++)
+                            if (!lstrcmpiW( entries[vis[i]].group, group_names[li[k].group] ))
+                            {
+                                add_cell( CELL_APP, vis[i], 1, r_lbody.left, r_lbody.top + y - list_scroll, r_lbody.right,
+                                          r_lbody.top + y + S( 38 ) - list_scroll );
+                                y += S( 38 );
+                            }
+                }
             }
+            free( li );
             app_content_h = y;
         }
         else if (mode == SP_VIEW_2COL || mode == SP_VIEW_GRID4 || mode == SP_VIEW_GRID5)
@@ -702,6 +798,16 @@ static void layout_cells(void)
         links_scroll = max( 0, min( links_max_scroll(), links_scroll ));
     }
     else for (i = 0; i < tb_cfg.link_count; i++) SetRectEmpty( &link_rc[i] );
+}
+
+/* Scroll offsets can only be clamped once the content height is known, so lay out a second time
+ * when a clamp moved them (a first clamp against the old, empty content used to reset every scroll). */
+static void layout_cells(void)
+{
+    int l = list_scroll, t = tiles_scroll, k = links_scroll;
+
+    layout_cells_pass();
+    if (l != list_scroll || t != tiles_scroll || k != links_scroll) layout_cells_pass();
 }
 
 /* which side of the panel a pane sits on: 0 left, 1 right, 2 top, 3 bottom (after mirroring) */
@@ -984,6 +1090,26 @@ static void close_panel(void)
 void hide_start_panel(void)
 {
     close_panel();
+}
+
+/* the Start panel stays above every application window, also full-screen ones */
+void start_panel_keep_on_top(void)
+{
+    HWND w;
+
+    if (!panel || !IsWindowVisible( panel )) return;
+    for (w = GetWindow( panel, GW_HWNDPREV ); w; w = GetWindow( w, GW_HWNDPREV ))
+    {
+        DWORD pid = 0;
+
+        if (!IsWindowVisible( w )) continue;
+        GetWindowThreadProcessId( w, &pid );
+        if (pid != GetCurrentProcessId())
+        {
+            SetWindowPos( panel, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+            return;
+        }
+    }
 }
 
 BOOL start_panel_visible(void)
@@ -1591,6 +1717,24 @@ static void paint_panel( HDC hdc )
             const struct app_entry *e = &entries[c->index];
 
             if (c->rc.bottom < r_lbody.top || c->rc.top > r_lbody.bottom) continue;
+            if (c->kind == CELL_FOLDER)
+            {
+                RECT t = c->rc;
+                int h = c->rc.bottom - c->rc.top, open = group_is_open( group_names[c->index] );
+                int ix = mirrored() ? c->rc.right - S( 22 ) : c->rc.left + S( 22 );
+
+                if (is_hot( HIT_FOLDER, c->index )) ui_fill( &cv, &t, fg, 26 );
+                ui_draw_glyph( cv.dc, GLYPH_FOLDER, ix, c->rc.top + h / 2, S( 22 ), fg );
+                if (mirrored()) { t.right = ix - S( 22 ); t.left += S( 30 ); }
+                else { t.left = ix + S( 22 ); t.right -= S( 30 ); }
+                SetTextColor( cv.dc, fg );
+                old_font = SelectObject( cv.dc, font_ui );
+                DrawTextW( cv.dc, group_names[c->index], -1, &t, (mirrored() ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX );
+                SelectObject( cv.dc, old_font );
+                ui_draw_glyph( cv.dc, chevron_for( FALSE, !open ), mirrored() ? c->rc.left + S( 16 ) : c->rc.right - S( 16 ),
+                               c->rc.top + h / 2, S( 14 ), fg );
+                continue;
+            }
             if (c->kind == CELL_HEADER)
             {
                 WCHAR letter[2] = { c->letter, 0 };
@@ -1634,7 +1778,8 @@ static void paint_panel( HDC hdc )
             else   /* list and two columns */
             {
                 int isz = S( 24 ), h = c->rc.bottom - c->rc.top;
-                int ix = mirrored() ? c->rc.right - S( 10 ) - isz : c->rc.left + S( 10 );
+                int indent = c->letter == 1 ? S( 24 ) : 0;
+                int ix = mirrored() ? c->rc.right - S( 10 ) - indent - isz : c->rc.left + S( 10 ) + indent;
                 RECT t = c->rc;
 
                 DrawIconEx( cv.dc, ix, c->rc.top + (h - isz) / 2, entry_icon( c->index ), isz, isz, 0, NULL, DI_NORMAL );
@@ -1763,9 +1908,9 @@ static struct hit hit_test( int x, int y )
 
     if (show_lbody && pt_in( &r_lbody, x, y ))
         for (i = n_cells - 1; i >= 0; i--)
-            if (cells[i].kind == CELL_APP && pt_in( &cells[i].rc, x, y ))
+            if ((cells[i].kind == CELL_APP || cells[i].kind == CELL_FOLDER) && pt_in( &cells[i].rc, x, y ))
             {
-                h.kind = HIT_APP;
+                h.kind = cells[i].kind == CELL_APP ? HIT_APP : HIT_FOLDER;
                 h.index = cells[i].index;
                 return h;
             }
@@ -1785,6 +1930,33 @@ static void do_shuffle(void)
     relayout();
 }
 
+/* the user name / picture opens a menu like Windows 10 */
+static void show_user_menu( POINT screen )
+{
+    HMENU menu = CreatePopupMenu();
+    int cmd;
+    WCHAR path[MAX_PATH];
+
+    AppendMenuW( menu, MF_STRING, 1, L"Change account name and picture..." );
+    AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+    AppendMenuW( menu, MF_STRING, 2, L"Open your user folder" );
+    AppendMenuW( menu, MF_STRING, 3, L"Open Documents" );
+    AppendMenuW( menu, MF_STRING, 4, L"Open Desktop" );
+    menu_open = TRUE;
+    cmd = ui_track_menu( menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, screen.x, screen.y, panel );
+    menu_open = FALSE;
+    DestroyMenu( menu );
+    if (!cmd) return;
+    close_panel();
+    switch (cmd)
+    {
+    case 1: show_settings_window( NULL, SETTINGS_PAGE_START ); break;
+    case 2: if (SUCCEEDED( SHGetFolderPathW( NULL, CSIDL_PROFILE, NULL, 0, path ))) ShellExecuteW( NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL ); break;
+    case 3: if (SUCCEEDED( SHGetFolderPathW( NULL, CSIDL_PERSONAL, NULL, 0, path ))) ShellExecuteW( NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL ); break;
+    case 4: if (SUCCEEDED( SHGetFolderPathW( NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, path ))) ShellExecuteW( NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL ); break;
+    }
+}
+
 static void activate( const struct hit *h )
 {
     switch (h->kind)
@@ -1793,8 +1965,17 @@ static void activate( const struct hit *h )
         if (h->index >= 0) bar_action( h->index );
         break;
     case HIT_USER:
-        close_panel();
-        show_settings_window( NULL, SETTINGS_PAGE_START );
+    {
+        POINT pt = { r_user.left, r_user.bottom };
+
+        ClientToScreen( panel, &pt );
+        show_user_menu( pt );
+        break;
+    }
+    case HIT_FOLDER:
+        if (h->index >= 0 && h->index < n_groups) group_toggle( group_names[h->index] );
+        layout_cells();
+        InvalidateRect( panel, NULL, FALSE );
         break;
     case HIT_LCOLLAPSE:
         tb_cfg.sp_list_collapsed = !tb_cfg.sp_list_collapsed;
@@ -1872,6 +2053,8 @@ static LRESULT CALLBACK edit_subproc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp 
     case WM_CHAR:
         if (wp == VK_RETURN || wp == VK_ESCAPE) return 0;
         break;
+    case WM_MOUSEWHEEL:           /* scroll the app list even while the search box has the focus */
+        return SendMessageW( panel, msg, wp, lp );
     }
     return CallWindowProcW( edit_orig, hwnd, msg, wp, lp );
 }
@@ -2033,7 +2216,14 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
         {
             struct hit h = hit_test( x, y );
 
-            if (h.kind == HIT_TILE)             /* a click, or the start of a drag */
+            if (h.kind == HIT_APP || h.kind == HIT_FOLDER)     /* a click, or the list is dragged */
+            {
+                pan_pending = TRUE; panning = FALSE;
+                pan_origin.x = x; pan_origin.y = y;
+                pan_start_scroll = list_scroll;
+                SetCapture( hwnd );
+            }
+            else if (h.kind == HIT_TILE)             /* a click, or the start of a drag */
             {
                 drag_tile = h.index;
                 drop_tile = -1;
@@ -2056,6 +2246,17 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
             if (TrackMouseEvent( &tme )) tracking = TRUE;
         }
         if (sb_dragging) { drag_scrollbar( y ); return 0; }
+        if (pan_pending)
+        {
+            if (!panning && abs( y - pan_origin.y ) > S( 8 )) panning = TRUE;
+            if (panning)
+            {
+                list_scroll = pan_start_scroll - (y - pan_origin.y);
+                layout_cells();
+                InvalidateRect( hwnd, NULL, FALSE );
+            }
+            return 0;
+        }
         if (drag_tile >= 0)
         {
             int i;
@@ -2094,6 +2295,16 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
             InvalidateRect( hwnd, NULL, FALSE );
             return 0;
         }
+        if (pan_pending)
+        {
+            BOOL was_pan = panning;
+
+            pan_pending = panning = FALSE;
+            ReleaseCapture();
+            if (!was_pan) { struct hit h = hit_test( x, y ); activate( &h ); }
+            else update_hover( x, y );
+            return 0;
+        }
         if (drag_tile >= 0)
         {
             int from = drag_tile, to = drop_tile;
@@ -2130,6 +2341,7 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 
     case WM_CAPTURECHANGED:
         sb_dragging = FALSE;
+        pan_pending = panning = FALSE;
         if (tile_dragging) InvalidateRect( hwnd, NULL, FALSE );
         tile_dragging = FALSE;
         drag_tile = drop_tile = -1;
