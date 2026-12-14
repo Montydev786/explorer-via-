@@ -26,7 +26,7 @@ name: Build custom explorer.exe
 
 on:
   workflow_dispatch:
- # push:
+  push:
     paths:
       - 'overlay/**'
       - 'setup/**'
@@ -203,6 +203,21 @@ jobs:
           make -j"$(nproc)" dlls/win32u/i386-windows/win32u.dll dlls/win32u/x86_64-windows/win32u.dll 2>&1 | tee ../../build_win32u.log || \
             make dlls/win32u/i386-windows/win32u.dll dlls/win32u/x86_64-windows/win32u.dll 2>&1 | tee -a ../../build_win32u.log
 
+      # comctl32 (common controls 6.0, also lives in winsxs) and gdiplus (also in winsxs): built from your uploaded
+      # sources, unchanged, so they stay identical to your Winlator Wine. Optional like the other DLLs.
+      - name: Build comctl32 + gdiplus (winsxs copies, optional)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          for d in comctl32 gdiplus; do
+            SRC=overlay-repo/overlay/dlls/$d
+            if [ -d "$SRC" ]; then cp -rv "$SRC"/. wine-src/dlls/$d/ > /dev/null; fi
+          done
+          cd wine-src/build-pe
+          T=""
+          for d in comctl32 gdiplus; do T="$T dlls/$d/i386-windows/$d.dll dlls/$d/x86_64-windows/$d.dll"; done
+          make -j"$(nproc)" $T 2>&1 | tee ../../build_winsxs.log || make $T 2>&1 | tee -a ../../build_winsxs.log
+
       # Runs whether the steps above succeeded or failed.
       - name: Upload build logs
         if: always()
@@ -214,6 +229,7 @@ jobs:
             build.log
             build_comdlg32.log
             build_win32u.log
+            build_winsxs.log
             fm-out/build_fm_x86.log
             fm-out/build_fm_x64.log
           if-no-files-found: warn
@@ -229,6 +245,10 @@ jobs:
           cp -v wine-src/build-pe/dlls/comdlg32/x86_64-windows/comdlg32.dll dist/comdlg32_x86_64.dll || true
           cp -v wine-src/build-pe/dlls/win32u/i386-windows/win32u.dll   dist/win32u_i386.dll   || true
           cp -v wine-src/build-pe/dlls/win32u/x86_64-windows/win32u.dll dist/win32u_x86_64.dll || true
+          for d in comctl32 gdiplus; do
+            cp -v wine-src/build-pe/dlls/$d/i386-windows/$d.dll   dist/${d}_i386.dll   || true
+            cp -v wine-src/build-pe/dlls/$d/x86_64-windows/$d.dll dist/${d}_x86_64.dll || true
+          done
           for a in x86 x64; do
             if [ -s "fm-out/winshellfm_$a.exe" ]; then cp -v "fm-out/winshellfm_$a.exe" "dist/winshellfm_$a.exe"; fi
           done
@@ -237,6 +257,55 @@ jobs:
 
       # Standalone mingw program (not part of the Wine tree). If it fails, the
       # explorer.exe artifact is still uploaded.
+
+      # One folder per place the files belong, plus a check of every PE file: right CPU type and, for the
+      # DLLs, Wine's "builtin DLL" mark (without it the loader would treat the file as a native DLL).
+      - name: Make the manual copy folders and check every file
+        run: |
+          set -e
+          M=dist/manual
+          mkdir -p $M/windows/system32 $M/windows/syswow64 $M/opt_wine_lib_wine/x86_64-windows $M/opt_wine_lib_wine/i386-windows
+          for f in explorer.exe comdlg32.dll win32u.dll comctl32.dll gdiplus.dll winshellfm.exe; do
+            base="${f%.*}"; ext="${f##*.}"
+            if [ -s "dist/${base}_x86_64.${ext}" ]; then
+              cp "dist/${base}_x86_64.${ext}" "$M/windows/system32/$f"
+              cp "dist/${base}_x86_64.${ext}" "$M/opt_wine_lib_wine/x86_64-windows/$f"
+            fi
+            if [ -s "dist/${base}_i386.${ext}" ]; then
+              cp "dist/${base}_i386.${ext}" "$M/windows/syswow64/$f"
+              cp "dist/${base}_i386.${ext}" "$M/opt_wine_lib_wine/i386-windows/$f"
+            fi
+          done
+          cat > $M/README.txt <<'EOT'
+          Copy by hand (the Setup program does this for you, with backups and checks):
+            windows/system32            ->  C:\windows\system32            (64-bit files)
+            windows/syswow64            ->  C:\windows\syswow64            (32-bit files)
+            opt_wine_lib_wine/x86_64-windows -> Z:\opt\wine\lib\wine\x86_64-windows
+            opt_wine_lib_wine/i386-windows   -> Z:\opt\wine\lib\wine\i386-windows
+          Replace every file in BOTH the C:\windows folder and the Z:\opt\wine\lib\wine folder, or the old copy keeps loading.
+          comctl32.dll and gdiplus.dll also exist as side-by-side copies: copy them into the matching folders of
+          C:\\windows\\winsxs too (x86_ = 32-bit file, amd64_ = 64-bit file):
+            *microsoft.windows.common-controls_6595b64144ccf1df_6.0.*   and   *microsoft.windows.gdiplus_6595b64144ccf1df_*
+          x86_64-unix (the .so libraries) is NOT replaced: it must stay the one your container shipped with.
+          Keep the originals first (rename them to name.orig).
+          EOT
+          python3 - <<'PY' | tee dist/BUILD_REPORT.txt
+          import glob, hashlib, struct, os
+          bad = 0
+          for f in sorted(glob.glob("dist/*.exe") + glob.glob("dist/*.dll")):
+              d = open(f, "rb").read()
+              if len(d) < 0x1000 or d[:2] != b"MZ":
+                  print("SKIP (not a PE)   ", f, len(d)); continue
+              pe = struct.unpack_from("<I", d, 0x3c)[0]
+              mach = struct.unpack_from("<H", d, pe + 4)[0]
+              cpu = {0x14c: "i386", 0x8664: "x86_64"}.get(mach, hex(mach))
+              sig = b"Wine builtin DLL" in d[:0x200]
+              want = "i386" if "_i386" in f else ("x86_64" if "_x86_64" in f else cpu)
+              ok = (cpu == want) and (sig or f.endswith(".exe"))
+              if not ok: bad += 1
+              print("%-5s %-38s %-7s builtin-mark=%-5s %9d bytes  sha256 %s" % ("OK" if ok else "CHECK", f, cpu, sig, len(d), hashlib.sha256(d).hexdigest()[:16]))
+          print("files needing a look:", bad)
+          PY
       - name: Build setup_explorer.exe (embeds both explorer builds)
         if: success()
         continue-on-error: true
@@ -253,6 +322,12 @@ jobs:
           for a in i386 x86_64; do
             if [ -s "dist/win32u_$a.dll" ]; then cp "dist/win32u_$a.dll" "setup-build/win32u_$a.dll"
             else printf 'placeholder: title bar not built' > "setup-build/win32u_$a.dll"; echo "::warning::win32u_$a.dll was not built - setup will not install it"; fi
+          done
+          for d in comctl32 gdiplus; do
+            for a in i386 x86_64; do
+              if [ -s "dist/${d}_$a.dll" ]; then cp "dist/${d}_$a.dll" "setup-build/${d}_$a.dll"
+              else printf 'placeholder: not built' > "setup-build/${d}_$a.dll"; echo "::warning::${d}_$a.dll was not built - setup will not install it"; fi
+            done
           done
           # the file manager is optional: a tiny placeholder tells setup to skip it
           for a in x86 x64; do
