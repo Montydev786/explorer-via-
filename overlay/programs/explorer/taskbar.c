@@ -281,6 +281,13 @@ static void compute_bar_rect(void)
     }
 }
 
+/* Auto reveal bar: while an application is maximized or full screen the taskbar behaves as if
+ * "auto-hide" and "reveal bar" were on (setting tb_cfg.reveal_auto). */
+static BOOL fs_active;
+
+static BOOL eff_autohide(void) { return tb_cfg.autohide || fs_active; }
+static BOOL eff_reveal(void)   { return tb_cfg.reveal_enabled || fs_active; }
+
 /* area of the screen that is NOT covered by the (non auto-hidden) bar */
 static void update_work_area(void)
 {
@@ -317,12 +324,6 @@ static void update_work_area(void)
     }
 }
 
-/* Auto reveal bar: while an application is maximized or full screen the taskbar behaves as if
- * "auto-hide" and "reveal bar" were on (setting tb_cfg.reveal_auto). */
-static BOOL fs_active;
-
-static BOOL eff_autohide(void) { return tb_cfg.autohide || fs_active; }
-static BOOL eff_reveal(void)   { return tb_cfg.reveal_enabled || fs_active; }
 
 static void get_reveal_rect( RECT *r )
 {
